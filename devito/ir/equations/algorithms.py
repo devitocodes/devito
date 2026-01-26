@@ -390,6 +390,7 @@ def _(d, mapper, rebuilt, sregistry):
     kwargs['functions'] = functions
 
     mapper[d] = d._rebuild(**kwargs)
+    mapper.update(zip(d.thickness, tkns, strict=True))
 
 
 def generate_conditionals(expr, input_expr, ordering):
