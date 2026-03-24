@@ -25,8 +25,8 @@ from devito.symbolics import (  # noqa
     FieldFromComposite, FieldFromPointer, IndexedPointer, IntDiv, ListInitializer,
     Namespace, ReservedWord, RoundUp, Rvalue, SizeOf, VectorAccess, cast, evalrel,
     has_integer_args, pow_to_mul, q_negative, q_positive, retrieve_derivatives,
-    retrieve_functions, retrieve_indexed, subs_if_composite, unevaluate, uxreplace,
-    xreplace_indices
+    retrieve_functions, retrieve_indexed, subs_if_composite, subs_op_args, unevaluate,
+    uxreplace, xreplace_indices
 )
 from devito.symbolics.unevaluation import Add as UnevalAdd
 from devito.symbolics.unevaluation import Mul as UnevalMul
@@ -1519,6 +1519,51 @@ def test_minmax_numbers_operator():
 
     assert np.all(f.data == 8)
     assert np.all(g.data == 3)
+
+
+def test_minmax_differentiable():
+    """Min/Max are differentiable, and remain so after a substitution."""
+    grid = Grid(shape=(4, 4))
+    u = Function(name='u', grid=grid, space_order=2)
+    v = Function(name='v', grid=grid, space_order=2)
+    w = Function(name='w', grid=grid, space_order=2)
+
+    for func in (Min, Max):
+        expr = func(u, v).subs(u, w)
+        assert expr == func(w, v)
+        assert isinstance(expr, func)
+        assert expr.dx == func(w, v).dx
+
+
+@pytest.mark.parametrize('expr, expected', [
+    ('x_M - x_m + 1', 9),
+    ('Min(x_M, x_m)', 2),
+    ('Max(x_M, x_m)', 10),
+    ('8*Max(x_M - x_m, 0)', 64),
+    ('8*Max(x_m - x_M, 0)', 0),
+    ('Min(x_M, Max(x_m, 3)) + 1', 4),
+])
+def test_subs_op_args(expr, expected):
+    """Substituting all of the arguments gives a number."""
+    x = Dimension(name='x')
+    expr = eval(expr, {'Min': Min, 'Max': Max,
+                       'x_m': x.symbolic_min, 'x_M': x.symbolic_max})
+
+    value = subs_op_args(expr, {'x_m': 2, 'x_M': 10})
+
+    assert value.is_Number
+    assert value == expected
+
+
+def test_subs_op_args_partial():
+    """The symbols without a corresponding argument are left untouched."""
+    x = Dimension(name='x')
+    y = Dimension(name='y')
+    expr = Min(x.symbolic_min, x.symbolic_max, y.symbolic_max)
+
+    value = subs_op_args(expr, {'x_m': 2, 'x_M': 10})
+
+    assert value == Min(2, y.symbolic_max)
 
 
 def test_minmax():

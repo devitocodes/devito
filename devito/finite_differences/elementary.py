@@ -2,7 +2,6 @@ import sympy
 from packaging.version import Version
 
 from devito.finite_differences.differentiable import DifferentiableFunction, diffify
-from devito.types.lazy import Evaluable
 
 
 class factorial(DifferentiableFunction, sympy.factorial):
@@ -105,11 +104,11 @@ class MinMaxMixin:
         return self.func(*self._evaluate_args(**kwargs), evaluate=False)
 
 
-class Min(MinMaxMixin, sympy.Min, Evaluable):
+class Min(MinMaxMixin, sympy.Min, DifferentiableFunction):
     __sympy_class__ = sympy.Min
 
 
-class Max(MinMaxMixin, sympy.Max, Evaluable):
+class Max(MinMaxMixin, sympy.Max, DifferentiableFunction):
     __sympy_class__ = sympy.Max
 
 
