@@ -1453,24 +1453,26 @@ class TestCoupledLinear:
         J00 = op._func_table['J00_MatMult0'].root
 
         # Essential BC row
-        assert 'a1[ix + 2][iy + 2] = (2.0/((o0->h_y*o0->h_y))' \
-            ' + 2.0/((o0->h_x*o0->h_x)))*o0->h_x*o0->h_y*a0[ix + 2][iy + 2];' in str(J00)
+        assert 'y_v[ix + 2][iy + 2] = (2.0/((ctx0->h_y*ctx0->h_y))' \
+            ' + 2.0/((ctx0->h_x*ctx0->h_x)))*ctx0->h_x*ctx0->h_y*x_v[ix + 2][iy + 2];' \
+            in str(J00)
         # Check zeroing of essential BC columns
-        assert 'a0[ix + 2][iy + 2] = 0.0;' in str(J00)
+        assert 'x_v[ix + 2][iy + 2] = 0.0;' in str(J00)
         # Interior loop
-        assert 'a1[ix + 2][iy + 2] = (2.0*(r0*a0[ix + 2][iy + 2] ' \
-            '+ r1*a0[ix + 2][iy + 2]) - (r0*a0[ix + 1][iy + 2] + ' \
-            'r0*a0[ix + 3][iy + 2] + r1*a0[ix + 2][iy + 1] ' \
-            '+ r1*a0[ix + 2][iy + 3]))*o0->h_x*o0->h_y;' in str(J00)
+        assert 'y_v[ix + 2][iy + 2] = (2.0*(r0*x_v[ix + 2][iy + 2] ' \
+            '+ r1*x_v[ix + 2][iy + 2]) - (r0*x_v[ix + 1][iy + 2] + ' \
+            'r0*x_v[ix + 3][iy + 2] + r1*x_v[ix + 2][iy + 1] ' \
+            '+ r1*x_v[ix + 2][iy + 3]))*ctx0->h_x*ctx0->h_y;' in str(J00)
 
-        # J00 and J11 are semantically identical so check efunc reuse
-        assert len(op._func_table.values()) == 10
-        # J00_MatMult0 is reused (in replace of J11_MatMult0)
+        # J00 and J11 are semantically identical, but are not currently reused,
+        # since extending the zeroing into the halo gives each block its own
+        # bound symbols (TODO: create these once per SubDimension to restore reuse)
+        assert len(op._func_table.values()) == 11
         create = op._func_table['MatCreateSubMatrices0'].root
         assert 'MatShellSetOperation(submat_arr[0],' \
             + 'MATOP_MULT,(void (*)(void))J00_MatMult0)' in str(create)
         assert 'MatShellSetOperation(submat_arr[3],' \
-            + 'MATOP_MULT,(void (*)(void))J00_MatMult0)' in str(create)
+            + 'MATOP_MULT,(void (*)(void))J11_MatMult0)' in str(create)
 
     # TODO: Test mixed, time dependent solvers
 

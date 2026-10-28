@@ -90,6 +90,18 @@ class ZeroColumn(EssentialBC):
     pass
 
 
+class InsertBC(EssentialBC):
+    """
+    Equation used to insert the boundary values into the input of the
+    residual, so that the interior stencil uses them.
+
+    Warnings
+    --------
+    Created and managed directly by Devito, not by users.
+    """
+    pass
+
+
 class ConstrainBC(EssentialBC):
     pass
 

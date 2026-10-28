@@ -3,7 +3,7 @@ import numpy as np
 from devito import Max, Min
 from devito.petsc.types.array import PETScArray
 from devito.petsc.types.dimension import SpaceDimMax, SpaceDimMin, SubDimMax, SubDimMin
-from devito.petsc.types.equation import CallbackEq, ConstrainBC
+from devito.petsc.types.equation import CallbackEq, ConstrainBC, InsertBC, ZeroColumn
 from devito.petsc.types.multigrid import (
     CoarseningFactorScalar, FineGlobalStartScalar, GlobalStartScalar
 )
@@ -78,13 +78,17 @@ def lower_multilevel_fine_grid_accesses(expressions, **kwargs):
 
 def constrain_essential_bcs(expressions, **kwargs):
     """
-    Expand loop bounds for `ConstrainBC` expressions so that each MPI rank
-    iterates over all locally visible constrained points, including those in
-    the halo. PETSc requires each rank to report all constrained nodes in its
-    local data region. The loops are not used for data access — only to
-    identify which local indices are constrained.
+    Expand loop bounds for `ConstrainBC`, `ZeroColumn` and `InsertBC` expressions
+    so that each MPI rank iterates over all locally visible boundary points,
+    including those in the halo. PETSc requires each rank to report all
+    constrained nodes in its local data region, and the ghost copies of the
+    boundary points in a callback's input must be set as well as the owned ones.
     """
-    constrain_expressions = [e for e in expressions if isinstance(e, ConstrainBC)]
+    # Also extend `ZeroColumn` and `InsertBC` into the halo, so ghost copies of
+    # BC points owned by neighbouring ranks are set too (input copy only, never
+    # an output)
+    halo_types = (ConstrainBC, ZeroColumn, InsertBC)
+    constrain_expressions = [e for e in expressions if isinstance(e, halo_types)]
     if not constrain_expressions:
         return expressions
 
@@ -135,7 +139,7 @@ def constrain_essential_bcs(expressions, **kwargs):
 
     # Apply mapper to expressions
     for e in expressions:
-        if not isinstance(e, ConstrainBC):
+        if not isinstance(e, halo_types):
             new_exprs.append(e)
             continue
 

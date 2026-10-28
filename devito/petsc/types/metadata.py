@@ -7,7 +7,8 @@ import sympy
 from devito.operations.solve import eval_time_derivatives
 from devito.petsc.config import petsc_variables
 from devito.petsc.types.equation import (
-    CallbackEq, EssentialBC, NoOfEssentialBC, PointEssentialBC, ZeroColumn, ZeroRow
+    CallbackEq, EssentialBC, InsertBC, NoOfEssentialBC, PointEssentialBC, ZeroColumn,
+    ZeroRow
 )
 from devito.petsc.types.object import PetscInt
 from devito.symbolics.extraction import centre_stencil, generate_targets, separate_eqn
@@ -642,11 +643,11 @@ class Residual:
                 is_multilevel=self.is_multilevel
             )
             # Move essential boundary condition to the right-hand side
-            zero_col = ZeroColumn(
+            insert_bc = InsertBC(
                 arrays['x'], eq.rhs.subs(self.time_mapper), subdomain=eq.subdomain,
                 is_multilevel=self.is_multilevel
             )
-            return (zero_row, zero_col)
+            return (zero_row, insert_bc)
 
         else:
             if isinstance(F_target, (int, float)):
@@ -729,11 +730,11 @@ class MixedResidual(Residual):
                 self.arrays[target]['f'], rhs, subdomain=expr.subdomain,
                 is_multilevel=self.is_multilevel
             )
-            zero_col = ZeroColumn(
+            insert_bc = InsertBC(
                 self.arrays[target]['x'], expr.rhs, subdomain=expr.subdomain,
                 is_multilevel=self.is_multilevel
             )
-            return (zero_row, zero_col)
+            return (zero_row, insert_bc)
 
         else:
             if isinstance(zeroed, (int, float)):
