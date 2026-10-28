@@ -5,6 +5,7 @@ import numpy as np
 import sympy
 
 from devito.operations.solve import eval_time_derivatives
+from devito.parameters import configuration
 from devito.petsc.config import petsc_variables
 from devito.petsc.types.equation import (
     CallbackEq, EssentialBC, InsertBC, NoOfEssentialBC, PointEssentialBC, ZeroColumn,
@@ -581,8 +582,10 @@ class Residual:
     interface for both linear and nonlinear problems.
 
     This class encapsulates the symbolic expressions used to construct the
-    residual function F(target) = F_(target) - b, where b contains all
-    terms independent of the solution `target`.
+    residual function F(target). By default every term stays in F, so that
+    `SNESSolve` solves F(target) = 0. With `configuration['petsc-separate-rhs']`,
+    the terms independent of the solution `target` are instead collected in b,
+    and `SNESSolve` solves F_(target) = b.
 
     References:
         - https://petsc.org/main/manual/snes/
@@ -594,6 +597,7 @@ class Residual:
         self.time_mapper = time_mapper
         self.scdiag = scdiag
         self.is_multilevel = is_multilevel
+        self.separate_rhs = configuration['petsc-separate-rhs']
         self._build_exprs()
 
     @property
@@ -611,6 +615,8 @@ class Residual:
         Stores the expressions used to generate the RHS
         vector `b` through the `FormRHS` callback generated at the IET level.
         The SNES solver is then called via `SNESSolve(..., b, target)`.
+        None unless `configuration['petsc-separate-rhs']` is set, in which
+        case no `FormRHS` is generated and `SNESSolve` takes NULL for `b`.
         """
         return self._b_exprs
 
@@ -621,13 +627,17 @@ class Residual:
         b_exprs = []
 
         for e in self.exprs:
-            b, F_target, _, targets = separate_eqn(e, self.target)
-            F_exprs.extend(self._make_F_target(e, F_target, targets))
-            # TODO: If b is zero then don't need a rhs vector+callback
-            b_exprs.extend(self._make_b(e, b))
+            b, F_target, zeroed, targets = separate_eqn(e, self.target)
+            if self.separate_rhs:
+                F_exprs.extend(self._make_F_target(e, F_target, targets))
+                # TODO: If b is zero then don't need a rhs vector+callback
+                b_exprs.extend(self._make_b(e, b))
+            else:
+                # Keep the constant terms in F, so that F(target) = 0
+                F_exprs.extend(self._make_F_target(e, zeroed, targets))
 
         self._F_exprs = tuple([self._scale_bcs(e) for e in F_exprs])
-        self._b_exprs = tuple(b_exprs)
+        self._b_exprs = tuple(b_exprs) if self.separate_rhs else None
 
     def _make_F_target(self, eq, F_target, targets):
         arrays = self.arrays[self.target]

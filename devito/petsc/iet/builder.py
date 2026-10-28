@@ -98,8 +98,11 @@ class BuilderBase:
 
     def _create_global_b_vector(self):
         """
-        Create the global vector b where F(x) = b.
+        Create the global vector b where F(x) = b, if the constant part is
+        kept separate.
         """
+        if not self.field_data.residual.b_exprs:
+            return None
         sobjs = self.solver_objs
         return petsc_call('DMCreateGlobalVector',
                           [sobjs['dmda'], Byref(sobjs['bglobal'])])

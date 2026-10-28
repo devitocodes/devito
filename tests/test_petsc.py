@@ -131,8 +131,18 @@ def test_petsc_subs():
         ' + arr(x, y - h_y)/h_y**2 + arr(x, y + h_y)/h_y**2'
 
 
+@pytest.fixture(params=[False, True], ids=['rhs_in_residual', 'separate_rhs'])
+def separate_rhs(request):
+    """
+    Run a test both with every term in the residual (the default) and with the
+    constant part evaluated separately by `FormRHS` and passed to `SNESSolve`.
+    """
+    with switchconfig(petsc_separate_rhs=request.param):
+        yield request.param
+
+
 @skipif('petsc')
-def test_petsc_solve():
+def test_petsc_solve(separate_rhs):
     """
     Test `petscsolve`.
     """
@@ -151,11 +161,10 @@ def test_petsc_solve():
     callable_roots = [meta_call.root for meta_call in op._func_table.values()]
 
     matvec_efunc = [root for root in callable_roots if root.name == 'MatMult0']
-
+    formfunc_efunc = [root for root in callable_roots if root.name == 'FormFunction0']
     b_efunc = [root for root in callable_roots if root.name == 'FormRHS0']
 
     action_expr = FindNodes(Expression).visit(matvec_efunc[0])
-    rhs_expr = FindNodes(Expression).visit(b_efunc[0])
 
     # TODO: Investigate why there are double brackets here
     # TODO: The output is technically "correct" but there are redundant operations that
@@ -169,7 +178,25 @@ def test_petsc_solve():
         ' + x_f[x + 2, y + 3]/((ctx0->h_y*ctx0->h_y)))*ctx0->h_x*ctx0->h_y'
     )
 
-    assert str(rhs_expr[-1].expr.rhs) == 'ctx0->h_x*ctx0->h_y*g[x + 2, y + 2]'
+    if separate_rhs:
+        # The constant part is evaluated by FormRHS and passed to SNESSolve as b
+        rhs_expr = FindNodes(Expression).visit(b_efunc[0])
+        assert str(rhs_expr[-1].expr.rhs) == 'ctx0->h_x*ctx0->h_y*g[x + 2, y + 2]'
+        assert 'SNESSolve(snes0,bglobal0,xglobal0)' in str(op)
+    else:
+        # Every term stays in the residual, and SNESSolve takes NULL for b
+        assert not b_efunc
+        residual_expr = FindNodes(Expression).visit(formfunc_efunc[0])
+        assert str(residual_expr[-1].expr.rhs) == (
+            '(x_f[x + 1, y + 2]/((ctx0->h_x*ctx0->h_x))'
+            ' - 2.0*x_f[x + 2, y + 2]/(ctx0->h_x*ctx0->h_x)'
+            ' + x_f[x + 3, y + 2]/((ctx0->h_x*ctx0->h_x))'
+            ' + x_f[x + 2, y + 1]/((ctx0->h_y*ctx0->h_y))'
+            ' - 2.0*x_f[x + 2, y + 2]/(ctx0->h_y*ctx0->h_y)'
+            ' + x_f[x + 2, y + 3]/((ctx0->h_y*ctx0->h_y))'
+            ' - g[x + 2, y + 2])*ctx0->h_x*ctx0->h_y'
+        )
+        assert 'SNESSolve(snes0,NULL,xglobal0)' in str(op)
 
     # Check the iteration bounds are correct.
     assert op.arguments().get('x_m') == 0
@@ -184,7 +211,7 @@ def test_petsc_solve():
 
 
 @skipif('petsc')
-def test_multiple_petsc_solves():
+def test_multiple_petsc_solves(separate_rhs):
     """
     Test multiple `petscsolve` calls, passed to a single `Operator`.
     """
@@ -207,10 +234,10 @@ def test_multiple_petsc_solves():
 
     callable_roots = [meta_call.root for meta_call in op._func_table.values()]
 
-    # One FormRHS, MatShellMult, FormFunction, PopulateMatContext, SetPetscOptions
-    # and ClearPetscOptions per solve.
+    # One MatShellMult, FormFunction, PopulateMatContext, SetPetscOptions and
+    # ClearPetscOptions per solve, plus a FormRHS if the constant part is separate.
     # TODO: Some efuncs are not reused where reuse is possible — investigate.
-    assert len(callable_roots) == 12
+    assert len(callable_roots) == (12 if separate_rhs else 10)
 
 
 @skipif('petsc')
@@ -445,7 +472,7 @@ def test_apply():
 
 
 @skipif('petsc')
-def test_petsc_frees():
+def test_petsc_frees(separate_rhs):
 
     grid = Grid((2, 2), dtype=np.float64)
 
@@ -460,13 +487,18 @@ def test_petsc_frees():
 
     frees = op.body.frees
 
-    # Check the frees appear in the following order
-    assert str(frees[0]) == 'PetscCall(VecDestroy(&bglobal0));'
-    assert str(frees[1]) == 'PetscCall(VecDestroy(&xglobal0));'
-    assert str(frees[2]) == 'PetscCall(VecDestroy(&xlocal0));'
-    assert str(frees[3]) == 'PetscCall(MatDestroy(&J0));'
-    assert str(frees[4]) == 'PetscCall(SNESDestroy(&snes0));'
-    assert str(frees[5]) == 'PetscCall(DMDestroy(&da0));'
+    # Check the frees appear in the following order, with the vector b only
+    # if the constant part is separate
+    expected = [
+        'PetscCall(VecDestroy(&xglobal0));',
+        'PetscCall(VecDestroy(&xlocal0));',
+        'PetscCall(MatDestroy(&J0));',
+        'PetscCall(SNESDestroy(&snes0));',
+        'PetscCall(DMDestroy(&da0));'
+    ]
+    if separate_rhs:
+        expected.insert(0, 'PetscCall(VecDestroy(&bglobal0));')
+    assert [str(i) for i in frees[:len(expected)]] == expected
 
 
 @skipif('petsc')
@@ -526,7 +558,7 @@ def test_start_ptr():
 class TestTimeLoop:
     @skipif('petsc')
     @pytest.mark.parametrize('dim', [1, 2, 3])
-    def test_time_dimensions(self, dim):
+    def test_time_dimensions(self, dim, separate_rhs):
         """
         Verify the following:
         - Modulo dimensions are correctly assigned and updated in the PETSc struct
@@ -536,6 +568,9 @@ class TestTimeLoop:
         """
         shape = tuple(11 for _ in range(dim))
         grid = Grid(shape=shape, dtype=np.float64)
+
+        # The callback that reads the earlier time levels
+        cb = 'FormRHS0' if separate_rhs else 'FormFunction0'
 
         # Modulo time stepping
         u1 = TimeFunction(name='u1', grid=grid, space_order=2)
@@ -547,7 +582,7 @@ class TestTimeLoop:
             op1 = Operator(petsc1)
             op1.apply(time_M=3)
         body1 = str(op1.body)
-        rhs1 = str(op1._func_table['FormRHS0'].root.ccode)
+        rhs1 = str(op1._func_table[cb].root.ccode)
 
         assert 'ctx0.t0 = t0' in body1
         assert 'ctx0.t1 = t1' not in body1
@@ -564,7 +599,7 @@ class TestTimeLoop:
             op2 = Operator(petsc2)
             op2.apply(time_M=3)
         body2 = str(op2.body)
-        rhs2 = str(op2._func_table['FormRHS0'].root.ccode)
+        rhs2 = str(op2._func_table[cb].root.ccode)
 
         assert 'ctx0.time = time' in body2
         assert 'ctx0->time' in rhs2
@@ -578,7 +613,7 @@ class TestTimeLoop:
             op3 = Operator(petsc3)
             op3.apply(time_M=3)
         body3 = str(op3.body)
-        rhs3 = str(op3._func_table['FormRHS0'].root.ccode)
+        rhs3 = str(op3._func_table[cb].root.ccode)
 
         assert 'ctx0.t0 = t0' in body3
         assert 'ctx0.t1 = t1' in body3
@@ -625,7 +660,7 @@ class TestTimeLoop:
 
     @skipif('petsc')
     @pytest.mark.parametrize('dim', [1, 2, 3])
-    def test_time_dim(self, dim):
+    def test_time_dim(self, dim, separate_rhs):
         """
         Verify the time loop abstraction
         when a mixture of TimeDimensions and time dependent
@@ -643,10 +678,12 @@ class TestTimeLoop:
             op.apply(time_M=1)
 
         body = str(op.body)
-        rhs = str(op._func_table['FormRHS0'].root.ccode)
+        cb = 'FormRHS0' if separate_rhs else 'FormFunction0'
+        rhs = str(op._func_table[cb].root.ccode)
 
         # Check both ctx0.t0 and ctx0.time are assigned since they are both used
-        # in the callback functions, specifically in FormRHS0
+        # in the callback functions, specifically in the one that reads the
+        # earlier time level (FormRHS0 if the constant part is separate)
         assert 'ctx0.t0 = t0' in body
         assert 'ctx0.time = time' in body
         assert 'ctx0->t0' in rhs
@@ -801,7 +838,7 @@ def test_jacobian():
 
 
 @skipif('petsc')
-def test_residual():
+def test_residual(separate_rhs):
     class SubLeft(SubDomain):
         name = 'subleft'
 
@@ -836,7 +873,10 @@ def test_residual():
     assert res.target == e
     # NOTE: This is likely to change when PetscSection + DMDA is supported
     assert len(res.F_exprs) == 5
-    assert len(res.b_exprs) == 3
+    if separate_rhs:
+        assert len(res.b_exprs) == 3
+    else:
+        assert res.b_exprs is None
 
     assert not res.time_mapper
     assert str(res.scdiag) == 'h_x*(1 - 2.0/h_x**2)'
@@ -920,7 +960,7 @@ class TestCoupledLinear:
         # less callback functions than solving them separately.
         # TODO: As noted in the other test, some efuncs are not reused
         # where reuse is possible, investigate.
-        assert len(callbacks1) == 12
+        assert len(callbacks1) == 10
         assert len(callbacks2) == 9
 
         # Check field_data type

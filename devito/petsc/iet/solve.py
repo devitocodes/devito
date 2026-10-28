@@ -42,7 +42,12 @@ class Solve:
         dmda = sobjs['dmda']
         callback_dm = self._callback_dm()
 
-        rhs_call = petsc_call(b_efunc.name, [callback_dm, sobjs['bglobal']])
+        if b_efunc:
+            rhs_call = petsc_call(b_efunc.name, [callback_dm, sobjs['bglobal']])
+            bglobal = sobjs['bglobal']
+        else:
+            rhs_call = None
+            bglobal = Null
 
         vec_place_array = self.time_dependence.place_array(target)
 
@@ -58,7 +63,7 @@ class Solve:
         )
 
         snes_solve = petsc_call('SNESSolve', [
-            sobjs['snes'], sobjs['bglobal'], sobjs['xglobal']]
+            sobjs['snes'], bglobal, sobjs['xglobal']]
         )
 
         dm_global_to_local_x = petsc_call('DMGlobalToLocal', [

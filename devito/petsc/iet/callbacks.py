@@ -118,8 +118,9 @@ class BaseCallbackBuilder:
         self._make_matvec(self.field_data.jacobian)
         # Make the residual callback
         self._make_formfunc()
-        # Make the RHS callback
-        self._make_formrhs()
+        # Make the RHS callback, if the constant part is kept separate
+        if self.field_data.residual.b_exprs:
+            self._make_formrhs()
         self._make_optional_callbacks()
         self._make_user_struct_efunc()
 

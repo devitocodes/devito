@@ -10,7 +10,14 @@ except ImportError:
 except MissingPetscException:
     petsc_variables = {}
 
+from devito.parameters import configuration
 from devito.tools import memoized_func
+
+# Whether a single field solve evaluates the constant part of its equations
+# separately, in a `FormRHS` callback, and passes it to `SNESSolve` as `b`.
+# By default every term stays in the residual, so that `SNESSolve` solves
+# F(x) = 0. Read when `petscsolve` is called, so it must be set before then.
+configuration.add('petsc-separate-rhs', 0, [0, 1], preprocessor=bool)
 
 
 class PetscOSError(OSError):
