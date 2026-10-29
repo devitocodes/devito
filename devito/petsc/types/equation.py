@@ -6,7 +6,7 @@ __all__ = ['CallbackEq', 'EssentialBC']
 class CallbackEq(Eq):
     """
     An equation built for a Jacobian/Residual/Diagonal/InitialGuess callback
-    body (FormFunction/FormRHS/MatMult/etc).
+    body (FormFunction/FormRHS/JacobianMult/etc).
 
     When `is_multilevel` is True, the equation stands in for a whole family
     of per-level equations, collapsed into one by PETSc's callback-sharing

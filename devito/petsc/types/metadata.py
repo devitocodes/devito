@@ -401,9 +401,9 @@ class Jacobian(BaseJacobian):
     def matvecs(self):
         # TODO: add shortcut explanation etc
         """
-        Stores the expressions used to generate the `MatMult` callback generated
-        at the IET level. This function is passed to PETSc via
-        `MatShellSetOperation(...,MATOP_MULT,(void (*)(void))MatMult)`.
+        Stores the expressions used to generate the `JacobianMult` callback
+        generated at the IET level. This function is passed to PETSc via
+        `MatShellSetOperation(...,MATOP_MULT,(void (*)(void))JacobianMult)`.
         """
         return self._matvecs
 

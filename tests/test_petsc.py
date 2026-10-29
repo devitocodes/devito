@@ -160,7 +160,7 @@ def test_petsc_solve(separate_rhs):
 
     callable_roots = [meta_call.root for meta_call in op._func_table.values()]
 
-    matvec_efunc = [root for root in callable_roots if root.name == 'MatMult0']
+    matvec_efunc = [root for root in callable_roots if root.name == 'JacobianMult0']
     formfunc_efunc = [root for root in callable_roots if root.name == 'FormFunction0']
     b_efunc = [root for root in callable_roots if root.name == 'FormRHS0']
 
@@ -436,7 +436,7 @@ def test_callback_arguments():
     with switchconfig(language='petsc'):
         op = Operator(petsc1)
 
-    mv = op._func_table['MatMult0'].root
+    mv = op._func_table['JacobianMult0'].root
     ff = op._func_table['FormFunction0'].root
 
     assert len(mv.parameters) == 3
@@ -517,7 +517,7 @@ def test_calls_to_callbacks():
 
     ccode = str(op.ccode)
 
-    assert '(void (*)(void))MatMult0' in ccode
+    assert '(void (*)(void))JacobianMult0' in ccode
     assert 'PetscCall(SNESSetFunction(snes0,NULL,FormFunction0,(void*)(da0)));' in ccode
 
 
@@ -1490,7 +1490,7 @@ class TestCoupledLinear:
             op = Operator(petsc)
 
         # Test scaling
-        J00 = op._func_table['J00_MatMult0'].root
+        J00 = op._func_table['J00_JacobianMult0'].root
 
         # Essential BC row
         assert 'y_v[ix + 2][iy + 2] = (2.0/((ctx0->h_y*ctx0->h_y))' \
@@ -1510,9 +1510,9 @@ class TestCoupledLinear:
         assert len(op._func_table.values()) == 11
         create = op._func_table['MatCreateSubMatrices0'].root
         assert 'MatShellSetOperation(submat_arr[0],' \
-            + 'MATOP_MULT,(void (*)(void))J00_MatMult0)' in str(create)
+            + 'MATOP_MULT,(void (*)(void))J00_JacobianMult0)' in str(create)
         assert 'MatShellSetOperation(submat_arr[3],' \
-            + 'MATOP_MULT,(void (*)(void))J11_MatMult0)' in str(create)
+            + 'MATOP_MULT,(void (*)(void))J11_JacobianMult0)' in str(create)
 
     # TODO: Test mixed, time dependent solvers
 

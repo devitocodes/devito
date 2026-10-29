@@ -193,7 +193,7 @@ class BaseCallbackBuilder:
         self._clear_options_efunc = clear_callback
         self._efuncs[clear_callback.name] = clear_callback
 
-    def _make_matvec(self, jacobian, prefix='MatMult'):
+    def _make_matvec(self, jacobian, prefix='JacobianMult'):
         # Compile `matvecs` into an IET via recursive compilation
         matvecs = jacobian.matvecs
         irs, _ = self.rcompile(
@@ -983,7 +983,7 @@ class CoupledCallbackBuilder(BaseCallbackBuilder):
 
     def _make_core(self):
         for sm in self.field_data.jacobian.nonzero_submatrices:
-            self._make_matvec(sm, prefix=f'{sm.name}_MatMult')
+            self._make_matvec(sm, prefix=f'{sm.name}_JacobianMult')
 
         self._make_options_callback()
         self._make_whole_matvec()
@@ -1000,7 +1000,7 @@ class CoupledCallbackBuilder(BaseCallbackBuilder):
 
         parameters = (objs['J'], objs['X'], objs['Y'])
         cb = self._make_petsc_callable(
-            'WholeMatMult', List(body=body), parameters=parameters
+            'WholeJacobianMult', List(body=body), parameters=parameters
         )
         self._main_matvec_efunc = cb
         self._efuncs[cb.name] = cb
