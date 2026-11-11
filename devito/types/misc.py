@@ -1,4 +1,4 @@
-from ctypes import c_double, c_void_p
+from ctypes import POINTER, _Pointer, c_double, c_void_p
 
 import numpy as np
 import sympy
@@ -228,6 +228,22 @@ class Pointer(LocalObject, sympy.Expr):
     @property
     def stars(self):
         return self._stars
+
+    def __reduce_ex__(self, proto):
+        args, kwargs = self.__getnewargs_ex__()
+        dtype = kwargs.pop('dtype')
+        depth = 0
+        # ctypes generates pointer classes dynamically; pickle their base type
+        while isinstance(dtype, type) and issubclass(dtype, _Pointer):
+            dtype = dtype._type_
+            depth += 1
+        return (self._unpickle, (type(self), args, kwargs, dtype, depth))
+
+    @staticmethod
+    def _unpickle(cls, args, kwargs, dtype, depth):
+        for _ in range(depth):
+            dtype = POINTER(dtype)
+        return cls(*args, dtype=dtype, **kwargs)
 
 
 class Indirection(Symbol):
