@@ -38,6 +38,16 @@ from devito.types.dimension import ModuloDimension, RankOffset
 from examples.seismic.acoustic import acoustic_setup
 
 
+class FirstRow(SubDomain):
+    """The first row along `y`, without the last node along `x`."""
+
+    name = 'first_row'
+
+    def define(self, dimensions):
+        x, y = dimensions
+        return {x: ('middle', 0, 1), y: ('left', 1)}
+
+
 class TestMPIUtils:
 
     @pytest.mark.parametrize('comm', [None, MPI.COMM_NULL], ids=['none', 'null'])
@@ -2349,6 +2359,29 @@ class TestCodeGeneration:
         data = g.data_gather(rank=0)
         if grid.distributor.myrank == 0:
             assert np.all(data[:, 0] == expected)
+
+    @pytest.mark.parallel(mode=2)
+    def test_avoid_hoisting_if_written_before(self, mode):
+        """A HaloSpot is not hoisted out of the time loop past a write it reads."""
+        grid = Grid(shape=(11, 11))
+        x, y = grid.dimensions
+        first_row = FirstRow(grid=grid)
+
+        u = TimeFunction(name='u', grid=grid, space_order=2)
+        f = Function(name='f', grid=grid, space_order=2)
+
+        eqns = [Eq(u.forward, u + 1),
+                Eq(u.forward, u.forward.subs({x: x + x.spacing, y: y + y.spacing}),
+                   subdomain=first_row),
+                Eq(f, u.forward.laplace)]
+
+        op = Operator(eqns)
+        op.apply(time_M=0)
+
+        check_halo_exchanges(op, 2, 2)
+        data = u.data_gather(rank=0)
+        if grid.distributor.myrank == 0:
+            assert np.all(data[1, :-1, 0] == 1)
 
     @pytest.mark.parallel(mode=1)
     def test_hoist_haloupdate_if_in_the_middle(self, mode):
