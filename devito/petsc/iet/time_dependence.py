@@ -1,6 +1,9 @@
 from functools import cached_property
 
+import sympy
+
 from devito.ir.iet import DummyExpr, Uxreplace
+from devito.ir.support import Backward
 from devito.petsc.iet.nodes import petsc_call
 from devito.symbolics import FieldFromComposite, FieldFromPointer, cast
 from devito.symbolics.unevaluation import Mul
@@ -148,17 +151,71 @@ class TimeDependent(TimeBase):
             start_ptr = sobjs[f'{target.name}_ptr']
 
             caster = cast(target.dtype, '*')
-            return (
+            data = caster(FieldFromPointer(target._C_field_data, target._C_symbol))
+            calls = (
                 DummyExpr(
-                    start_ptr,
-                    caster(
-                        FieldFromPointer(target._C_field_data, target._C_symbol)
-                    ) + Mul(target_time, sobjs['localsize']),
-                    init=True
+                    start_ptr, data + Mul(target_time, sobjs['localsize']), init=True
                 ),
-                petsc_call('VecPlaceArray', [xlocal, start_ptr])
             )
+
+            # Initial guess - copy the previous time level into the target's level
+            prev_index = self._previous_level_index(target)
+            if prev_index is not None:
+                prev_ptr = sobjs[f'{target.name}_prev_ptr']
+                calls += (
+                    DummyExpr(
+                        prev_ptr, data + Mul(prev_index, sobjs['localsize']),
+                        init=True
+                    ),
+                    petsc_call(
+                        'PetscArraycpy', [start_ptr, prev_ptr, sobjs['localsize']]
+                    ),
+                )
+
+            return calls + (petsc_call('VecPlaceArray', [xlocal, start_ptr]),)
         return super().place_array(target)
+
+    def _previous_level_index(self, target):
+        """
+        Index of the time level before the target's level, which is copied into
+        the target's level as the initial guess, or None if no copy is made.
+        """
+        # TODO: fix for coupled solves - they currently have no `_prev_ptr`
+        if f'{target.name}_prev_ptr' not in self.sobjs:
+            return None
+
+        # The time loop around the solve. Without one, there is nothing to copy
+        time_iteration = next((i for i in self.iters if i.dim.is_Time), None)
+        if time_iteration is None:
+            return None
+
+        # The level before the target's level, one step back in the direction
+        # in which the time loop runs
+        if time_iteration.direction == Backward:
+            step = -1
+        else:
+            step = 1
+        previous_offset = self._time_offset(target) - step
+
+        # With a rotating buffer, the index wraps around the target's own
+        # buffer size. The names of the time loop's modulo dimensions are not
+        # used, as they carry no meaning
+        time = time_iteration.dim
+        function = target.function
+        if function._time_buffering:
+            buffer_size = function.time_size
+            return sympy.Mod(time + previous_offset % buffer_size, buffer_size)
+
+        # With `save=n`, every level has its own slot, so no modulo is needed
+        return time + previous_offset
+
+    def _time_offset(self, target):
+        """
+        Time offset of the target's level, e.g. 1 for `u(t + dt)`.
+        """
+        time_dimension = target.dimensions[target.function._time_position]
+        target_index = self.target_time(target)
+        return int((target_index - time_dimension) / self.time_spacing)
 
     def reset_array(self, target):
         if self.is_target_time(target):

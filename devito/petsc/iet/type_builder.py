@@ -85,6 +85,11 @@ class BaseTypeBuilder:
         base_dict[f'{target.name}_ptr'] = StartPtr(
             sreg.make_name(prefix=f'{target.name}_ptr'), target.dtype
         )
+        # Pointer to the previous time level, copied into the target's level
+        # as the initial guess
+        base_dict[f'{target.name}_prev_ptr'] = StartPtr(
+            sreg.make_name(prefix=f'{target.name}_prev'), target.dtype
+        )
 
     def _make_lc_arrays(self, distributor):
         """

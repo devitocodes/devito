@@ -691,8 +691,8 @@ class TestTimeLoop:
 
         # Check the output is as expected given two time steps have been
         # executed (time_M=1)
-        assert np.all(u.data[1] == 1.)
-        assert np.all(u.data[0] == 3.)
+        assert np.allclose(u.data[1], 1.)
+        assert np.allclose(u.data[0], 3.)
 
 
 @skipif('petsc')
