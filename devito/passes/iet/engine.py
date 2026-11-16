@@ -452,7 +452,9 @@ def reuse_efuncs(root, efuncs, sregistry=None):
 
         # Avoid premature lowering of AsyncCalls -- it would obscenely
         # complicate the logic of the `pthredify` pass
-        if isinstance(efunc, AsyncCallable):
+        # TODO: rethink FixedArgsCallable (for PETSc callbacks), e.g. allow
+        # merging when they read the same struct data
+        if isinstance(efunc, (AsyncCallable, FixedArgsCallable)):
             mapper[len(mapper)] = (efunc, [efunc])
             continue
 

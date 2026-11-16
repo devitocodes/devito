@@ -956,12 +956,10 @@ class TestCoupledLinear:
         callbacks1 = [meta_call.root for meta_call in op1._func_table.values()]
         callbacks2 = [meta_call.root for meta_call in op2._func_table.values()]
 
-        # Solving for multiple fields within the same matrix system requires
-        # less callback functions than solving them separately.
-        # TODO: As noted in the other test, some efuncs are not reused
-        # where reuse is possible, investigate.
+        # PETSc callbacks are FixedArgsCallables, so `reuse_efuncs` does not
+        # merge identical ones ... can be optimised later...
         assert len(callbacks1) == 10
-        assert len(callbacks2) == 9
+        assert len(callbacks2) == 10
 
         # Check field_data type
         field0 = petsc1.rhs.field_data
