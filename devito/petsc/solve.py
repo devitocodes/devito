@@ -5,6 +5,7 @@ from devito.petsc.types import (
     MultipleFieldData, PETScArray, Residual
 )
 from devito.petsc.types.equation import EssentialBC
+from devito.petsc.types.nullspace import NullSpace
 from devito.symbolics import retrieve_dimensions, retrieve_functions
 from devito.tools import as_tuple, filter_ordered
 from devito.types import Border, Constant, SteppingDimension, Symbol, TimeDimension
@@ -15,7 +16,8 @@ __all__ = ['petscsolve']
 
 def petscsolve(expressions, target=None, solver_parameters=None,
                options_prefix=None, get_info=None, constrain_bcs=False,
-               hierarchy=None, restriction='interpolation_transpose'):
+               hierarchy=None, restriction='interpolation_transpose',
+               nullspace=None, transpose_nullspace=None):
     """
     Returns a symbolic expression representing a linear PETSc solver,
     enriched with all the necessary metadata for execution within an `Operator`.
@@ -89,17 +91,46 @@ def petscsolve(expressions, target=None, solver_parameters=None,
         - 'interpolation_transpose' (default): `R = P^T`
         - 'full_weighting': column sums of P are used as row scalings
 
+    nullspace : NullSpace, optional
+        The null space of the operator, for a singular system such as the
+        Laplacian with Neumann conditions on the whole boundary, whose solution
+        is only defined up to a constant. It is attached to the Jacobian with
+        `MatSetNullSpace`, and PETSc removes it from the Krylov search
+        directions, so that among all the solutions it returns the one with no
+        part along the null space. For the constant null space, this is the
+        solution with zero mean. Only `NullSpace(constant=True)` is currently
+        supported.
+
+    transpose_nullspace : NullSpace, optional
+        The null space of the transpose of the operator. It is attached to the
+        Jacobian with `MatSetTransposeNullSpace`, and PETSc removes it from the
+        right hand side before each solve, so that the system solved has a
+        solution (is consistent). For a symmetric operator, pass the same object
+        as `nullspace`.
+
     Returns
     -------
     Eq:
         A symbolic expression that wraps the linear solver.
         This can be passed directly to a Devito Operator.
     """
+    for name, ns in (('nullspace', nullspace),
+                     ('transpose_nullspace', transpose_nullspace)):
+        if ns is not None and not isinstance(ns, NullSpace):
+            raise TypeError(
+                f"`{name}` must be a `NullSpace`, got {type(ns).__name__}."
+            )
+
     if target is not None:
         return InjectSolve(solver_parameters, {target: expressions},
                            options_prefix, get_info, constrain_bcs,
-                           hierarchy, restriction).build_expr()
+                           hierarchy, restriction, nullspace=nullspace,
+                           transpose_nullspace=transpose_nullspace).build_expr()
     else:
+        if nullspace is not None or transpose_nullspace is not None:
+            raise NotImplementedError(
+                "Null spaces are not yet supported for coupled systems."
+            )
         return InjectMixedSolve(solver_parameters, expressions,
                                 options_prefix, get_info, constrain_bcs).build_expr()
 
@@ -107,8 +138,11 @@ def petscsolve(expressions, target=None, solver_parameters=None,
 class InjectSolve:
     def __init__(self, solver_parameters=None, target_exprs=None, options_prefix=None,
                  get_info=None, constrain_bcs=False, hierarchy=None,
-                 restriction='interpolation_transpose'):
+                 restriction='interpolation_transpose', nullspace=None,
+                 transpose_nullspace=None):
         self.solver_parameters = linear_solver_parameters(solver_parameters)
+        self.nullspace = nullspace
+        self.transpose_nullspace = transpose_nullspace
         self.time_mapper = None
         self.target_exprs = target_exprs
         self.hierarchy = hierarchy
@@ -159,7 +193,9 @@ class InjectSolve:
             user_prefix=self.user_prefix,
             formatted_prefix=self.formatted_prefix,
             get_info=self.get_info,
-            multigrid_metadata=self._multigrid_metadata
+            multigrid_metadata=self._multigrid_metadata,
+            nullspace=self.nullspace,
+            transpose_nullspace=self.transpose_nullspace
         )
         return PetscEq(target, linear_solve)
 

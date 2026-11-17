@@ -1,11 +1,11 @@
 import numpy as np
 
 from devito.petsc.types import (
-    DM, KSP, PC, SNES, CallbackPetscInt, DummyArg, JacobianStruct, Mat, MatReuse, MPIComm,
-    NofSubMats, PetscBundle, PetscErrorCode, PetscInt, PetscMPIInt, PetscSectionGlobal,
-    PetscSectionLocal, PetscSF, PointerDM, PointerDMArg, PointerIS, PointerMat,
-    PointerMatArg, PointerPetscInt, PointerVecArg, StartPtr, SubMatrixStruct, Vec,
-    VecScatter
+    DM, KSP, PC, SNES, CallbackPetscInt, DummyArg, JacobianStruct, Mat, MatNullSpace,
+    MatReuse, MPIComm, NofSubMats, PetscBundle, PetscErrorCode, PetscInt, PetscMPIInt,
+    PetscSectionGlobal, PetscSectionLocal, PetscSF, PointerDM, PointerDMArg, PointerIS,
+    PointerMat, PointerMatArg, PointerPetscInt, PointerVecArg, StartPtr, SubMatrixStruct,
+    Vec, VecScatter
 )
 from devito.symbolics import String
 from devito.tools import frozendict
@@ -57,6 +57,7 @@ class BaseTypeBuilder:
 
         base_dict = {
             'Jac': Mat(sreg.make_name(prefix='J')),
+            'nullspace': MatNullSpace(sreg.make_name(prefix='nullspace')),
             'xglobal': Vec(sreg.make_name(prefix='xglobal')),
             'xlocal': Vec(sreg.make_name(prefix='xlocal')),
             'bglobal': Vec(sreg.make_name(prefix='bglobal')),

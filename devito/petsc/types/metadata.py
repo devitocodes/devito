@@ -45,12 +45,14 @@ class SolverMetaData(MetaData):
     __rargs__ = ('expr',)
     __rkwargs__ = ('solver_parameters', 'field_data', 'time_mapper',
                    'localinfo', 'user_prefix', 'formatted_prefix',
-                   'get_info', 'multigrid_metadata')
+                   'get_info', 'multigrid_metadata', 'nullspace',
+                   'transpose_nullspace')
 
     def __new__(cls, expr, solver_parameters=None,
                 field_data=None, time_mapper=None, localinfo=None,
                 user_prefix=None, formatted_prefix=None,
-                get_info=None, multigrid_metadata=None, **kwargs):
+                get_info=None, multigrid_metadata=None, nullspace=None,
+                transpose_nullspace=None, **kwargs):
 
         with sympy_mutex:
             if isinstance(expr, tuple):
@@ -66,6 +68,8 @@ class SolverMetaData(MetaData):
         obj.formatted_prefix = formatted_prefix
         obj.get_info = get_info if get_info is not None else []
         obj.multigrid_metadata = multigrid_metadata
+        obj.nullspace = nullspace
+        obj.transpose_nullspace = transpose_nullspace
         return obj
 
     def __repr__(self):
@@ -79,13 +83,16 @@ class SolverMetaData(MetaData):
     __hash__ = sympy.Basic.__hash__
 
     def _hashable_content(self):
-        return (self.expr, self.formatted_prefix, self.solver_parameters)
+        return (self.expr, self.formatted_prefix, self.solver_parameters,
+                self.nullspace, self.transpose_nullspace)
 
     def __eq__(self, other):
         return (isinstance(other, SolverMetaData) and
                 self.expr == other.expr and
                 self.formatted_prefix == other.formatted_prefix
-                and self.solver_parameters == other.solver_parameters)
+                and self.solver_parameters == other.solver_parameters
+                and self.nullspace == other.nullspace
+                and self.transpose_nullspace == other.transpose_nullspace)
 
     @property
     def grid(self):

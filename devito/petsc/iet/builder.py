@@ -139,6 +139,32 @@ class BuilderBase:
             [sobjs['Jac'], 'MATOP_GET_DIAGONAL', MatShellSetOp(efunc.name, void, void)]
         )
 
+    def _nullspace_calls(self):
+        """
+        Attach the null space of the operator, and/or of its transpose, to the
+        Jacobian, so that PETSc can solve a singular system. This must happen
+        before `SNESSetFromOptions` passes the Jacobian to the `KSP`.
+        https://petsc.org/main/manual/ksp/#solving-singular-systems
+        """
+        rhs = self.inject_solve.expr.rhs
+        nullspace = rhs.nullspace
+        transpose_nullspace = rhs.transpose_nullspace
+        if nullspace is None and transpose_nullspace is None:
+            return ()
+
+        # Only the constant null space is supported, so a single
+        # `MatNullSpace` serves as both the null space and its transpose
+        sobjs = self.solver_objs
+        nsp = sobjs['nullspace']
+        calls = [petsc_call(
+            'MatNullSpaceCreate', [sobjs['comm'], 'PETSC_TRUE', 0, Null, Byref(nsp)]
+        )]
+        if nullspace is not None:
+            calls.append(petsc_call('MatSetNullSpace', [sobjs['Jac'], nsp]))
+        if transpose_nullspace is not None:
+            calls.append(petsc_call('MatSetTransposeNullSpace', [sobjs['Jac'], nsp]))
+        return tuple(calls)
+
     def _setup(self):
         sobjs = self.solver_objs
         dmda = sobjs['dmda']
@@ -192,6 +218,7 @@ class BuilderBase:
             snes_set_dm,
             create_matrix,
             snes_set_jac,
+            *self._nullspace_calls(),
             global_x,
             self._create_local_x_vector(),
             get_local_size,

@@ -5,3 +5,4 @@ from .equation import *  # noqa
 from .macros import *  # noqa
 from .modes import *  # noqa
 from .multigrid import *  # noqa
+from .nullspace import *  # noqa

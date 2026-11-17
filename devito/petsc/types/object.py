@@ -93,6 +93,17 @@ class PointerMatArg(Mat):
     _C_modifier = ' *'
 
 
+class MatNullSpace(PetscObject):
+    """
+    PETSc null space object (MatNullSpace), attached to the Jacobian.
+    https://petsc.org/main/manualpages/Mat/MatNullSpace/
+    """
+    dtype = CustomDtype('MatNullSpace')
+
+    def _C_free_impl(self):
+        return petsc_call('MatNullSpaceDestroy', [Byref(self.function)])
+
+
 class Vec(PetscObject):
     """
     PETSc vector object (Vec).
@@ -470,6 +481,7 @@ FREE_PRIORITY = {
     VecScatter: 2,
     Vec: 3,
     Mat: 4,
+    MatNullSpace: 4,
     SNES: 5,
     PetscSectionGlobal: 6,
     DM: 7,
