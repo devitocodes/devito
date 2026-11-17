@@ -11,7 +11,9 @@ try:
 except ImportError:
     from numpy import i0
 
-from devito.finite_differences.differentiable import LocalScatter, LocalSum, Mul, WeightsExpr
+from devito.finite_differences.differentiable import (
+    LocalScatter, LocalSum, Mul, WeightsExpr
+)
 from devito.finite_differences.elementary import floor
 from devito.logger import warning
 from devito.symbolics import INT, retrieve_function_carriers, retrieve_functions
