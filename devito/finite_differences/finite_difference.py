@@ -30,7 +30,8 @@ _PRECISION = {np.float32: 9, np.float64: 20, np.complex64: 9, np.complex128: 20}
 
 
 @check_input
-def cross_derivative(expr, dims, fd_order, deriv_order, x0=None, side=None, **kwargs):
+def cross_derivative(expr, dims, fd_order, deriv_order, x0=None, side=None,
+                     fd_indices=None, **kwargs):
     """
     Arbitrary-order cross derivative of a given expression.
 
@@ -56,6 +57,8 @@ def cross_derivative(expr, dims, fd_order, deriv_order, x0=None, side=None, **kw
     expand : bool, optional, default=True
         If True, the derivative is fully expanded as a sum of products,
         otherwise an IndexSum is returned.
+    fd_indices : dict of {Dimension: tuple of numbers}, optional
+        The stencil points along each Dimension (see `generic_derivative`).
 
     Returns
     -------
@@ -95,9 +98,10 @@ f(x + 2*h_x, y + h_y)*g(x + 2*h_x, y + h_y)/h_x) + \
 f(x + 2*h_x, y + 2*h_y)*g(x + 2*h_x, y + 2*h_y)/h_x)/h_y
     """
     x0 = x0 or {}
+    fd_indices = fd_indices or {}
     for d, fd, dim in zip(deriv_order, fd_order, dims, strict=True):
         expr = generic_derivative(expr, dim=dim, fd_order=fd, deriv_order=d, x0=x0,
-                                  side=side, **kwargs)
+                                  side=side, fd_indices=fd_indices.get(dim), **kwargs)
 
     return expr
 
@@ -128,7 +132,8 @@ def index_at(expr, dim):
 @check_input
 def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
                        coefficients='taylor', expand=True, weights=None, side=None,
-                       subdomain=None, arithm_mode='default', spacing_map=None):
+                       subdomain=None, arithm_mode='default', spacing_map=None,
+                       fd_indices=None):
     """
     Arbitrary-order derivative of a given expression.
 
@@ -162,6 +167,9 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
         Use FP32 or FP16 weights, respectively, for half-precision fields.
     spacing_map : dict, optional
         Known spacing values, e.g. `grid.spacing_map`. Other spacings stay symbolic.
+    fd_indices : tuple of numbers, optional
+        The stencil points, as offsets from `x0` in grid spacings. They replace
+        the points given by `fd_order` and `side`.
 
     Returns
     -------
@@ -173,9 +181,10 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
     if deriv_order == 1 and fd_order == 2 and side is None:
         fd_order = 1
 
-    # Zeroth order is the identity when `expr` already sits at `x0`, not a
-    # stencil centred there.
-    if deriv_order == 0 and (not x0 or index_at(expr, dim) == x0.get(dim)):
+    # A zeroth-order derivative of `expr` at its own point is `expr` itself,
+    # unless the stencil points are given
+    if deriv_order == 0 and fd_indices is None and \
+            (not x0 or index_at(expr, dim) == x0.get(dim)):
         return expr
 
     # Enforce stable time coefficients
@@ -183,7 +192,8 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
 
     return make_derivative(expr, dim, fd_order, deriv_order, side,
                            matvec, x0, coefficients, expand, weights, subdomain,
-                           arithm_mode=arithm_mode, spacing_map=spacing_map)
+                           arithm_mode=arithm_mode, spacing_map=spacing_map,
+                           fd_indices=fd_indices)
 
 
 # Backward compatibility
@@ -193,7 +203,7 @@ def first_derivative(expr, dim, fd_order, **kwargs):
 
 def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coefficients,
                     expand, weights=None, subdomain=None, arithm_mode='default',
-                    spacing_map=None):
+                    spacing_map=None, fd_indices=None):
     """Build an expanded sum or an indexed stencil from the same weights."""
     # Expand short time stencils to simplify buffering and streaming
     expand = True if dim.is_Time else expand
@@ -201,7 +211,7 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
     # The stencil indices
     nweights, wdim, scale = process_weights(weights, expr, dim)
     indices, x0 = generate_indices(expr, dim, fd_order, side=side, matvec=matvec,
-                                   x0=x0, nweights=nweights)
+                                   x0=x0, nweights=nweights, fd_indices=fd_indices)
     # Finite difference weights corresponding to the indices. Computed via the
     # `coefficients` method (`taylor` or `symbolic`)
     if weights is None:
@@ -246,6 +256,9 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
         growth = merge_growth([expr._growth, {dim.root: indices.radius}])
     else:
         growth = {}
+    # Expanded, a single tap is a product, which has no growth to carry
+    if growth and len(indices) == 1:
+        expand = False
 
     if not expand and indices.expr is not None:
         weights = Weights(name='w', dimensions=indices.free_dim,
