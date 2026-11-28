@@ -132,18 +132,46 @@ CUDA-aware MPI is not assumed. OpenACC kernels continue to consume GPU tensor
 pointers directly, without staging. Install `.[mpi]` and an MPI runtime to use
 distributed execution.
 
-Autograd tensors are not supported. PyTorch has no read-only views, so
-`data_ro_*` returns independent snapshots. Negative-stride tensor reads produce
-copies because PyTorch cannot represent negative-stride views; direct assignment
-through negative slices writes back to the original allocation. Combining
-negative strides with advanced tensor indexing is not currently supported.
+Raw tensor overrides and TorchAllocator storage require detached tensors.
+PyTorch has no read-only views, so `data_ro_*` returns independent snapshots.
+Negative-stride tensor reads produce copies because PyTorch cannot represent
+negative-stride views. Direct assignment through negative slices writes back
+to the original allocation. Combining negative strides with advanced tensor
+indexing is currently unsupported.
 
-For an explicit differentiable integration, see
-[the diffusion layer example](../examples/pytorch/devito_layer.py).
-That CPU-only `nn.Module`
-supplies a verified first-order input adjoint for a fixed linear diffusion
-operator. Its native kernels receive detached workspaces; the autograd bridge
-does not make arbitrary Operators or physical coefficients differentiable.
+## Symbolic stencil autograd
+
+`devito.torch.TorchStencil` wraps an explicit spatial expression as a PyTorch
+module. Input tensors follow the order of the supplied Devito Functions. This
+example computes gradients for both the initial state and a spatially varying
+coefficient through two stencil steps.
+
+```python
+import torch
+from devito import Function, Grid
+from devito.torch import TorchStencil
+
+grid = Grid(shape=(32, 32), extent=(31., 31.))
+u = Function(name='u', grid=grid, space_order=2)
+alpha = Function(name='alpha', grid=grid, space_order=0)
+step = TorchStencil(u + alpha*u.laplace, u, alpha)
+
+initial = torch.randn(32, 32, requires_grad=True)
+coefficient = torch.full((32, 32), 0.1, requires_grad=True)
+result = step(step(initial, coefficient), coefficient)
+result.square().mean().backward()
+```
+
+Devito evaluates the symbolic finite differences when constructing the module.
+The module lowers the resulting stencil reads and arithmetic to PyTorch tensor
+operations. PyTorch records padding, slicing, and pointwise operations in its
+autograd graph and computes gradients through them.
+
+This interface supports serial CPU float32 and float64 tensors on an unstaggered
+grid with a fixed zero halo. Express coefficients as numeric literals or tensor
+fields. Use repeated module calls for time stepping. The
+[fixed diffusion example](../examples/pytorch/devito_layer.py) demonstrates
+training a network around a time-loop Operator.
 
 ```sh
 OMP_NUM_THREADS=2 python -m pytest -q \

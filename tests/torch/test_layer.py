@@ -78,3 +78,33 @@ def test_invalid_input():
         layer(torch.zeros(8, 8))
     with pytest.raises(TypeError):
         layer(torch.zeros((1, 1, 8, 8), dtype=torch.int64))
+
+
+def test_symbolic_stencil_autograd():
+    import numpy as np
+
+    from devito import Function, Grid
+    from devito.torch import TorchStencil
+
+    grid = Grid(shape=(4, 5), extent=(6., 4.))
+    state = Function(name='state', grid=grid, space_order=2, dtype=np.float64)
+    weight = Function(name='weight', grid=grid, space_order=0, dtype=np.float64)
+    layer = TorchStencil(state + weight*state.dx**2, state, weight)
+
+    value = torch.randn(5, 4, dtype=torch.float64).T.requires_grad_()
+    coefficient = torch.randn_like(value, requires_grad=True)
+
+    def reference(x, w):
+        shifted = torch.nn.functional.pad(x, (0, 0, 0, 1))[1:]
+        return x + w*((shifted - x)/2)**2
+
+    result = layer(layer(value, coefficient), coefficient)
+    expected = reference(reference(value, coefficient), coefficient)
+    seed = torch.randn_like(result)
+    actual_gradients = torch.autograd.grad(result, (value, coefficient), seed)
+    expected_gradients = torch.autograd.grad(expected, (value, coefficient), seed)
+    torch.testing.assert_close(result, expected)
+    for actual, expected in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual, expected)
+    assert torch.autograd.gradcheck(layer, (value, coefficient), fast_mode=True)
+    assert torch.autograd.gradgradcheck(layer, (value, coefficient), fast_mode=True)
