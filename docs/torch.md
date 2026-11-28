@@ -167,6 +167,21 @@ The module lowers the resulting stencil reads and arithmetic to PyTorch tensor
 operations. PyTorch records padding, slicing, and pointwise operations in its
 autograd graph and computes gradients through them.
 
+Devito also exposes `directional_derivative(expression, field, direction)`
+independently of PyTorch. It applies the chain rule to the symbolic expression
+and preserves unevaluated finite-difference operators. Use the returned
+expression in an `Eq` or pass it to `TorchStencil` to evaluate the
+Jacobian-vector product on tensors. For the example above:
+
+```python
+from devito import directional_derivative
+
+du = Function(name='du', grid=grid, space_order=2)
+tangent = directional_derivative(u + alpha*u.laplace, u, du)
+jvp = TorchStencil(tangent, alpha, du)
+variation = jvp(coefficient, torch.ones_like(initial))
+```
+
 This interface supports serial CPU float32 and float64 tensors on an unstaggered
 grid with a fixed zero halo. Express coefficients as numeric literals or tensor
 fields. Use repeated module calls for time stepping. The
