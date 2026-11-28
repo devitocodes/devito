@@ -2213,3 +2213,48 @@ class TestHaloZero:
         lhs = np.vdot(out.data, out_bar.data)
         rhs = np.vdot(q.data, q_bar.data)
         assert np.isclose(lhs, rhs, rtol=1e-12)
+
+
+def test_symbolic_directional_derivative():
+    from devito import directional_derivative
+
+    grid = Grid(shape=(7, 8))
+    u = TimeFunction(name='u', grid=grid, space_order=4)
+    v = TimeFunction(name='v', grid=grid, space_order=4)
+    primal = (u*u).dx(side=left, fd_order=3)
+    tangent = directional_derivative(primal, u, v)
+
+    assert isinstance(tangent, Derivative)
+    assert tangent.side == primal.side
+    assert tangent.fd_order == primal.fd_order
+    assert simplify(tangent.expr - 2*u*v) == 0
+    assert directional_derivative(u.forward + u.dx.T, u, v) == v.forward + v.dx.T
+    assert directional_derivative(sin(u)*u.dy, u, v) == cos(u)*v*u.dy + sin(u)*v.dy
+
+
+def test_directional_derivative_operator():
+    from devito import directional_derivative
+
+    grid = Grid(shape=(7, 8))
+    u = Function(name='u', grid=grid, space_order=2, dtype=np.float64)
+    v = Function(name='v', grid=grid, space_order=2, dtype=np.float64)
+    out = Function(name='out', grid=grid, space_order=0, dtype=np.float64)
+    expression = (u**2).dx
+    apply = Operator(Eq(out, expression))
+    apply_tangent = Operator(Eq(out, directional_derivative(expression, u, v)))
+    rng = np.random.default_rng(11)
+    state, direction = rng.standard_normal((2, *grid.shape))
+    v.data[:] = direction
+
+    epsilon = 1e-5
+    u.data[:] = state + epsilon * direction
+    apply()
+    plus = out.data.copy()
+    u.data[:] = state - epsilon * direction
+    apply()
+    minus = out.data.copy()
+
+    u.data[:] = state
+    apply_tangent()
+    np.testing.assert_allclose(out.data, (plus - minus) / (2 * epsilon),
+                               rtol=1e-8, atol=1e-8)
