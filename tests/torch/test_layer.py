@@ -83,13 +83,14 @@ def test_invalid_input():
 def test_symbolic_stencil_autograd():
     import numpy as np
 
-    from devito import Function, Grid
+    from devito import Function, Grid, directional_derivative
     from devito.torch import TorchStencil
 
     grid = Grid(shape=(4, 5), extent=(6., 4.))
     state = Function(name='state', grid=grid, space_order=2, dtype=np.float64)
     weight = Function(name='weight', grid=grid, space_order=0, dtype=np.float64)
-    layer = TorchStencil(state + weight*state.dx**2, state, weight)
+    expression = state + weight*state.dx**2
+    layer = TorchStencil(expression, state, weight)
 
     value = torch.randn(5, 4, dtype=torch.float64).T.requires_grad_()
     coefficient = torch.randn_like(value, requires_grad=True)
@@ -108,3 +109,12 @@ def test_symbolic_stencil_autograd():
         torch.testing.assert_close(actual, expected)
     assert torch.autograd.gradcheck(layer, (value, coefficient), fast_mode=True)
     assert torch.autograd.gradgradcheck(layer, (value, coefficient), fast_mode=True)
+
+    direction = Function(name='direction', grid=grid, space_order=2, dtype=np.float64)
+    symbolic = directional_derivative(expression, state, direction)
+    linearized = TorchStencil(symbolic, state, weight, direction)
+    perturbation = torch.randn_like(value)
+    _, tangent = torch.func.jvp(
+        lambda x: layer(x, coefficient), (value,), (perturbation,)
+    )
+    torch.testing.assert_close(linearized(value, coefficient, perturbation), tangent)
