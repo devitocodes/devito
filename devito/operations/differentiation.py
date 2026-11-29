@@ -11,9 +11,11 @@ from devito.finite_differences.differentiable import (
 from devito.symbolics import (
     retrieve_derivatives, retrieve_functions, retrieve_indexed, search
 )
-from devito.types.dense import Function
+from devito.types.dense import Function, TimeFunction
+from devito.types.dimension import Dimension
+from devito.types.equation import Eq
 
-__all__ = ['adjoint_derivative', 'directional_derivative']
+__all__ = ['adjoint_derivative', 'adjoint_time_step', 'directional_derivative']
 
 
 def directional_derivative(expression, field, direction):
@@ -48,7 +50,70 @@ def adjoint_derivative(expression, field, seed):
     `u.forward = expr`, use the seed at the output time level and assign
     the result at the input time level.
     """
-    if not isinstance(field, Function) or field is not field.function:
+    return _adjoint_derivative(expression, field, seed)
+
+
+def adjoint_time_step(eq, adjoint):
+    """
+    Transpose an explicit, time-invariant linear update `Eq(u.forward, rhs)`.
+
+    The adjoint at the loop time corresponds to the forward update's output
+    level. The returned equation writes `adjoint.backward` and includes
+    contributions from all forward time lags. Run it backwards with zero
+    terminal data for a source-to-receiver map. Add receiver injection and
+    source sampling as separate sparse operations.
+
+    The update must cover the full spatial domain. Its wavefield may read
+    several time levels, but spatial reads must be at reference indices
+    except for offsets introduced by finite-difference operators.
+    """
+    if type(eq) is not Eq or not isinstance(eq.lhs, TimeFunction):
+        raise TypeError('Expected an explicit TimeFunction update')
+    if not isinstance(adjoint, TimeFunction) or adjoint is not adjoint.function:
+        raise TypeError('Expected an adjoint TimeFunction at its reference indices')
+
+    field = eq.lhs.function
+    if adjoint == field or adjoint.time_order != field.time_order:
+        raise ValueError('Use a distinct adjoint with matching time order')
+    if field.grid is None or adjoint.grid is not field.grid:
+        raise ValueError('Expected forward and adjoint fields on the same grid')
+    if eq.lhs != field.forward:
+        raise ValueError('Expected an update of the forward time level')
+    if eq.subdomain is not None and eq.subdomain.dimensions != field.grid.dimensions:
+        raise NotImplementedError('Expected a full-domain time update')
+
+    if eq._implicit_dims or eq.substitutions is not None or eq.interp_mode is not None:
+        raise NotImplementedError('Time update equation overrides are unsupported')
+
+    operands = search(eq.rhs, (Function, Dimension), visit='bfs_first_hit')
+    if any(isinstance(i, Dimension) and i.is_Time for i in operands):
+        raise NotImplementedError('Expected a time-invariant linear update')
+
+    reads = retrieve_functions(eq.rhs)
+    if any(f.function == adjoint for f in reads):
+        raise ValueError('The adjoint field already occurs in the forward update')
+
+    terms = []
+    for access in dict.fromkeys(f for f in reads if f.function == field):
+        if access.indices[1:] != field.indices[1:]:
+            raise NotImplementedError('Expected reference spatial indices')
+        lag = (field.indices[0] - access.indices[0])/field.time_dim.spacing
+        if not lag.is_Integer or lag < 0 or lag >= field.time_order:
+            raise NotImplementedError('Expected a fixed time lag within the buffer')
+        shift = field.indices[0] - access.indices[0]
+        seed = adjoint._rebuild(adjoint.indices[0] + shift, *adjoint.indices[1:])
+        term = _adjoint_derivative(eq.rhs, access, seed, time_levels=True)
+        if any(f.is_TimeDependent and f.function != adjoint
+               for f in retrieve_functions(term, mode='unique')):
+            raise NotImplementedError('Expected a time-invariant linear update')
+        terms.append(term)
+
+    return Eq(adjoint.backward, Add(*terms), subdomain=eq.subdomain)
+
+
+def _adjoint_derivative(expression, field, seed, *, time_levels=False):
+    if (not isinstance(field, Function)
+            or (not time_levels and field is not field.function)):
         raise TypeError('Expected a Devito Function at its reference indices')
     if field.grid is None or not field.staggered.on_node:
         raise ValueError('Expected a Function on an unstaggered grid')
@@ -59,7 +124,7 @@ def adjoint_derivative(expression, field, seed):
             or seed.dtype != field.dtype):
         raise ValueError('Expected a cotangent Function with the input grid and dtype')
 
-    expr = _validate_expression(expression)
+    expr = _validate_expression(expression, time_levels=time_levels)
     for f in retrieve_functions(expr, mode='unique'):
         if (not isinstance(f, Function) or f.grid is not field.grid
                 or not f.staggered.on_node or f.dtype != field.dtype
@@ -67,7 +132,8 @@ def adjoint_derivative(expression, field, seed):
             raise NotImplementedError(
                 'Adjoint requires one unstaggered grid, dtype and Taylor weights'
             )
-        if f.function == field and f != field:
+        if (f.function == field.function and f != field
+                and (not time_levels or f.indices[1:] != field.indices[1:])):
             raise NotImplementedError('Adjoint of a shifted input requires bounds')
 
     for d in retrieve_derivatives(expr, mode='unique'):
@@ -78,9 +144,13 @@ def adjoint_derivative(expression, field, seed):
     return _cotangent(expr, field, seed)
 
 
-def _validate_expression(expr):
+def _validate_expression(expr, *, time_levels=False):
     expr = sympy.sympify(expr)
-    evaluated = search(expr, lambda e: isinstance(e, (EvalDerivative, IndexDerivative)))
+    # solve() expands the time derivatives to isolate the forward level.
+    evaluated_types = (IndexDerivative,)
+    if not time_levels:
+        evaluated_types += (EvalDerivative,)
+    evaluated = search(expr, lambda e: isinstance(e, evaluated_types))
     if evaluated or retrieve_indexed(expr):
         raise ValueError('Pass an unevaluated Devito expression')
 

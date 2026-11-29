@@ -4,7 +4,7 @@ from sympy import simplify
 
 from devito import (
     CELL, Derivative, Eq, Function, Grid, Operator, TimeFunction, adjoint_derivative,
-    directional_derivative, exp, left, right, sin
+    adjoint_time_step, directional_derivative, exp, left, right, sin
 )
 
 
@@ -224,3 +224,60 @@ def test_adjoint_rejects_staggered_field():
 
     with pytest.raises(ValueError, match='unstaggered grid'):
         adjoint_derivative(u.dx, u, seed)
+
+
+@pytest.mark.parametrize('kind', ['nonlinear', 'time-dependent'])
+def test_adjoint_time_step_requires_stationary_linear_update(kind):
+    grid = Grid(shape=(7,))
+    u = TimeFunction(name='u', grid=grid, time_order=2, space_order=2)
+    adjoint = TimeFunction(name='adjoint', grid=grid, time_order=2, space_order=2)
+    rhs = u**2 if kind == 'nonlinear' else grid.stepping_dim*u
+
+    with pytest.raises(NotImplementedError, match='time-invariant linear update'):
+        adjoint_time_step(Eq(u.forward, rhs - u.backward), adjoint)
+
+
+@pytest.mark.parametrize('kernel', ['OT2', 'OT4'])
+@pytest.mark.parametrize('shape,interpolation', [
+    ((23, 27), 'linear'),
+    ((15, 17, 19), 'sinc'),
+], ids=['2d-linear', '3d-sinc'])
+@pytest.mark.parametrize('offset', [0., 2.5], ids=['on-grid', 'off-grid'])
+def test_iso_acoustic_source_to_receiver_adjoint(kernel, shape, interpolation, offset):
+    from examples.seismic.acoustic import acoustic_setup
+    from examples.seismic.acoustic.operators import AdjointOperator
+
+    space_order = 4
+    solver = acoustic_setup(shape=shape, spacing=(10.,)*len(shape), nbl=8,
+                            tn=200., space_order=space_order, kernel=kernel,
+                            dtype=np.float64, interpolation=interpolation)
+    model, geometry = solver.model, solver.geometry
+    source = geometry.new_src(name='src', src_type=None)
+    shot = geometry.new_rec(name='rec')
+    residual = geometry.new_rec(name='residual')
+    gradient = geometry.new_src(name='srca', src_type=None)
+    for point_source in (source, gradient):
+        point_source.coordinates.data[:] = geometry.src_positions + offset
+    for receiver in (shot, residual):
+        receiver.coordinates.data[:] = geometry.rec_positions + offset
+
+    rng = np.random.default_rng(33)
+    source.data[:] = rng.normal(size=source.shape)
+    residual.data[:] = rng.normal(size=residual.shape)
+
+    solver.forward(src=source, rec=shot)
+
+    reverse = AdjointOperator(model, geometry, space_order=space_order, kernel=kernel,
+                              symbolic=True)
+    reverse.apply(rec=residual, srca=gradient, dt=solver.dt)
+
+    np.testing.assert_allclose(np.vdot(shot.data, residual.data),
+                               np.vdot(source.data, gradient.data),
+                               rtol=1e-10, atol=1e-10)
+
+    # The hand-written adjoint agrees for the native acquisition geometry.
+    # For fractional coordinates, check the transpose of the forward map.
+    if offset == 0:
+        reference = geometry.new_src(name='reference', src_type=None)
+        solver.adjoint(rec=residual, srca=reference)
+        np.testing.assert_allclose(gradient.data, reference.data, rtol=1e-10, atol=1e-10)

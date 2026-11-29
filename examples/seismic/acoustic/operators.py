@@ -1,4 +1,6 @@
-from devito import Eq, Function, Inc, Operator, TimeFunction, sign, solve
+from devito import (
+    Eq, Function, Inc, Operator, TimeFunction, adjoint_time_step, sign, solve
+)
 from devito.symbolics import INT, retrieve_derivatives, retrieve_functions
 
 
@@ -151,7 +153,7 @@ def ForwardOperator(model, geometry, space_order=4,
 
 
 def AdjointOperator(model, geometry, space_order=4,
-                    kernel='OT2', **kwargs):
+                    kernel='OT2', symbolic=False, **kwargs):
     """
     Construct an adjoint modelling operator in an acoustic media.
 
@@ -166,6 +168,9 @@ def AdjointOperator(model, geometry, space_order=4,
         Space discretization order.
     kernel : str, optional
         Type of discretization, 'OT2' or 'OT4'.
+    symbolic : bool, optional
+        Derive the discrete adjoint from the forward time update. Supports
+        absorbing boundaries for both OT2 and OT4.
     """
     m = model.m
 
@@ -175,6 +180,19 @@ def AdjointOperator(model, geometry, space_order=4,
     rec = geometry.rec
 
     s = model.grid.stepping_dim.spacing
+    if symbolic:
+        if model.fs:
+            raise NotImplementedError('Symbolic adjoint requires absorbing boundaries')
+        u = TimeFunction(name='u', grid=model.grid, time_order=2, space_order=space_order)
+        step, = iso_stencil(u, model, kernel)
+
+        # At loop time t, v carries the cotangent of u.forward.
+        eqn = [adjoint_time_step(step, v)]
+        receivers = rec.inject(field=v.backward, expr=rec)
+        source_a = srca.interpolate(expr=v * s**2 / m)
+        return Operator(eqn + receivers + source_a, subs=model.spacing_map,
+                        name='SymbolicAdjoint', **kwargs)
+
     eqn = iso_stencil(v, model, kernel, forward=False)
 
     # Construct expression to inject receiver values
