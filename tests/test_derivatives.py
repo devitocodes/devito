@@ -2302,6 +2302,45 @@ def test_symbolic_adjoint_dot_product(kind):
                                np.vdot(v.data, jtw.data), rtol=1e-8, atol=1e-8)
 
 
+@pytest.mark.parametrize('transpose_x,transpose_y', [
+    (False, False), (True, False), (False, True), (True, True)
+])
+def test_symbolic_adjoint_matches_discrete_matrix(transpose_x, transpose_y):
+    from devito import adjoint_derivative
+
+    grid = Grid(shape=(5, 6), extent=(4., 5.))
+    kwargs = {'grid': grid, 'space_order': 4, 'dtype': np.float64}
+    u, a, w, out, adjoint_out = (Function(name=name, **kwargs)
+                                 for name in ('u', 'a', 'w', 'out', 'adjoint_out'))
+    rng = np.random.default_rng(11)
+    a.data[:] = rng.uniform(.2, 1., size=grid.shape)
+    dx = u.dx(side=left)
+    dx = dx.T if transpose_x else dx
+    dy = (a*dx).dy(side=right)
+    expression = dy.T if transpose_y else dy
+
+    # Sample the compiled primal map on every basis vector, including edges.
+    # This reference uses neither symbolic AD nor Devito's transpose to build
+    # the expected adjoint.
+    primal = Operator(Eq(out, expression))
+    adjoint = Operator(Eq(adjoint_out, adjoint_derivative(expression, u, w)))
+    matrix = np.empty((u.data.size, u.data.size))
+    actual = np.empty_like(matrix)
+    for column, index in enumerate(np.ndindex(grid.shape)):
+        u.data[index] = 1
+        primal.apply()
+        matrix[:, column] = out.data.ravel()
+        u.data[index] = 0
+
+        w.data[index] = 1
+        adjoint.apply()
+        actual[:, column] = adjoint_out.data.ravel()
+        w.data[index] = 0
+
+    assert not np.allclose(matrix, matrix.T)
+    np.testing.assert_allclose(actual, matrix.T, rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.parametrize('nonlinear', [False, True])
 def test_symbolic_adjoint_time_stepping_operator(nonlinear):
     from devito import adjoint_derivative

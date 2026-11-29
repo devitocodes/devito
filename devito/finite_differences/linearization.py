@@ -147,6 +147,8 @@ def adjoint_derivative(expression, field, seed):
         if node == field:
             return cotangent
         if isinstance(node, Derivative):
+            # Apply this stencil's transpose before reversing its operand.
+            # For an already transposed stencil, .T restores the forward stencil.
             return reverse(node.expr, node.T._rebuild(expr=cotangent))
         active = tuple(depends(arg) for arg in node.args)
         return Add(*(reverse(node.args[i], partial * cotangent)
