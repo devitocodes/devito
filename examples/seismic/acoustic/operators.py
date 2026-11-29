@@ -1,5 +1,5 @@
 from devito import (
-    Eq, Function, Inc, Operator, TimeFunction, adjoint_time_step, sign, solve
+    Eq, Function, Inc, Operator, TimeFunction, adjoint_propagator, sign, solve
 )
 from devito.symbolics import INT, retrieve_derivatives, retrieve_functions
 
@@ -129,27 +129,18 @@ def ForwardOperator(model, geometry, space_order=4,
     kernel : str, optional
         Type of discretization, 'OT2' or 'OT4'.
     """
-    m = model.m
-
-    # Create symbols for forward wavefield, source and receivers
     u = TimeFunction(name='u', grid=model.grid,
                      save=geometry.nt if save else None,
                      time_order=2, space_order=space_order)
-    src = geometry.src
-    rec = geometry.rec
+    equations = _forward_equations(model, kernel, u, geometry.src, geometry.rec)
+    return Operator(equations, subs=model.spacing_map, name='Forward', **kwargs)
 
+
+def _forward_equations(model, kernel, u, src, rec):
     s = model.grid.stepping_dim.spacing
-    eqn = iso_stencil(u, model, kernel)
-
-    # Construct expression to inject source values
-    src_term = src.inject(field=u.forward, expr=src * s**2 / m)
-
-    # Create interpolation expression for receivers
-    rec_term = rec.interpolate(expr=u)
-
-    # Substitute spacing terms to reduce flops
-    return Operator(eqn + src_term + rec_term, subs=model.spacing_map,
-                    name='Forward', **kwargs)
+    return (iso_stencil(u, model, kernel)
+            + src.inject(field=u.forward, expr=src * s**2 / model.m)
+            + rec.interpolate(expr=u))
 
 
 def AdjointOperator(model, geometry, space_order=4,
@@ -184,14 +175,10 @@ def AdjointOperator(model, geometry, space_order=4,
         if model.fs:
             raise NotImplementedError('Symbolic adjoint requires absorbing boundaries')
         u = TimeFunction(name='u', grid=model.grid, time_order=2, space_order=space_order)
-        step, = iso_stencil(u, model, kernel)
-
-        # At loop time t, v carries the cotangent of u.forward.
-        eqn = [adjoint_time_step(step, v)]
-        receivers = rec.inject(field=v.backward, expr=rec)
-        source_a = srca.interpolate(expr=v * s**2 / m)
-        return Operator(eqn + receivers + source_a, subs=model.spacing_map,
-                        name='SymbolicAdjoint', **kwargs)
+        src = geometry.src
+        equations = _forward_equations(model, kernel, u, src, rec)
+        reverse = adjoint_propagator(equations, v, {src: srca, rec: rec})
+        return Operator(reverse, subs=model.spacing_map, name='SymbolicAdjoint', **kwargs)
 
     eqn = iso_stencil(v, model, kernel, forward=False)
 

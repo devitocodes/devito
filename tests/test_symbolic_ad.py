@@ -3,8 +3,9 @@ import pytest
 from sympy import simplify
 
 from devito import (
-    CELL, Derivative, Eq, Function, Grid, Operator, TimeFunction, adjoint_derivative,
-    adjoint_time_step, directional_derivative, exp, left, right, sin
+    CELL, Derivative, Eq, Function, Grid, Operator, SparseTimeFunction, TimeFunction,
+    adjoint_derivative, adjoint_propagator, adjoint_time_step, diff,
+    directional_derivative, exp, left, right, sin
 )
 
 
@@ -237,6 +238,46 @@ def test_adjoint_time_step_requires_stationary_linear_update(kind):
         adjoint_time_step(Eq(u.forward, rhs - u.backward), adjoint)
 
 
+def test_adjoint_propagator_transposes_weighted_sparse_operations():
+    grid = Grid(shape=(11, 13), extent=(10., 12.), dtype=np.float64)
+    nt = 9
+    u = TimeFunction(name='u', grid=grid, time_order=2, space_order=2)
+    adjoint = TimeFunction(name='adjoint', grid=grid, time_order=2, space_order=2)
+    scale = Function(name='scale', grid=grid, space_order=2)
+    scale.data[:] = np.linspace(.1, .6, 11)[:, None]
+
+    source_coords = [(3.25, 5.5), (5.5, 8.25)]
+    receiver_coords = [(4.75, 6.5), (6.25, 7.75)]
+
+    def sparse(name, coordinates):
+        return SparseTimeFunction(name=name, grid=grid, nt=nt,
+                                  npoint=len(coordinates), coordinates=coordinates)
+
+    source = sparse('source', source_coords)
+    gradient = sparse('gradient', source_coords)
+    shot = sparse('shot', receiver_coords)
+    shot_scaled = sparse('shot_scaled', receiver_coords)
+    seed = sparse('seed', receiver_coords)
+    seed_scaled = sparse('seed_scaled', receiver_coords)
+    rng = np.random.default_rng(8)
+    for samples in (source, seed, seed_scaled):
+        samples.data[:] = rng.normal(size=samples.shape)
+
+    equations = [Eq(u.forward, 1.2*u - .4*u.backward + .1*u.dx.T),
+                 source.inject(field=u.forward, expr=scale*source),
+                 shot.interpolate(expr=u), shot_scaled.interpolate(expr=-2*scale*u)]
+    cotangents = {source: gradient, shot: seed, shot_scaled: seed_scaled}
+    reverse = adjoint_propagator(equations, adjoint, cotangents)
+
+    bounds = {'time_m': 1, 'time_M': nt - 2}
+    Operator(equations).apply(**bounds)
+    Operator(reverse).apply(**bounds)
+
+    data_dot = np.vdot(shot.data, seed.data) + np.vdot(shot_scaled.data, seed_scaled.data)
+    np.testing.assert_allclose(data_dot, np.vdot(source.data, gradient.data),
+                               rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.parametrize('kernel', ['OT2', 'OT4'])
 @pytest.mark.parametrize('shape,interpolation', [
     ((23, 27), 'linear'),
@@ -281,3 +322,41 @@ def test_iso_acoustic_source_to_receiver_adjoint(kernel, shape, interpolation, o
         reference = geometry.new_src(name='reference', src_type=None)
         solver.adjoint(rec=residual, srca=reference)
         np.testing.assert_allclose(gradient.data, reference.data, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize('kernel', ['OT2', 'OT4'])
+def test_diff_acoustic_operator_wrt_squared_slowness(kernel):
+    from examples.seismic.acoustic import acoustic_setup
+
+    solver = acoustic_setup(shape=(21, 25), spacing=(10., 10.), nbl=8,
+                            tn=160., space_order=4, kernel=kernel, dtype=np.float64)
+    model, geometry = solver.model, solver.geometry
+    source = geometry.new_src(name='src', src_type=None)
+    rng = np.random.default_rng(17)
+    source.data[:] = rng.normal(size=source.shape)
+
+    dm = Function(name='dm', grid=model.grid, dtype=np.float64, space_order=4)
+    dm.data[8:-8, 8:-8] = rng.normal(size=model.shape)
+    forward = solver.op_fwd(False)
+    if kernel == 'OT2':
+        differentiated = diff(forward, model.m)
+        differentiated.perturbation.data[:] = dm.data
+    else:
+        differentiated = diff(forward, model.m, direction=dm)
+    receiver_tangent, = differentiated.derivative_outputs.values()
+    dt = solver.dt
+    differentiated.apply(src=source, dt=dt)
+
+    velocity = model.vp.data.copy()
+    slowness = 1 / velocity**2
+    epsilon = 2e-6
+    model.vp.data[:] = (slowness + epsilon*dm.data)**-.5
+    plus = solver.forward(src=source, dt=dt)[0].data.copy()
+    model.vp.data[:] = (slowness - epsilon*dm.data)**-.5
+    minus = solver.forward(src=source, dt=dt)[0].data.copy()
+    model.vp.data[:] = velocity
+
+    finite_difference = (plus - minus) / (2*epsilon)
+    assert np.linalg.norm(finite_difference) > 0
+    np.testing.assert_allclose(receiver_tangent.data, finite_difference,
+                               rtol=1e-5, atol=1e-6)

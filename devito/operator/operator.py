@@ -172,7 +172,8 @@ class Operator(Callable):
             # can't do anything useful with it
             return super().__new__(cls, **kwargs)
 
-        # Parse input arguments
+        # Keep the DSL inputs for symbolic transforms of this Operator.
+        construction_options = kwargs.copy()
         kwargs = parse_kwargs(**kwargs)
 
         # The Operator type for the given target
@@ -190,6 +191,8 @@ class Operator(Callable):
             finally:
                 CacheInstances.clear_caches()
                 memoized_func.clear_build_caches()
+        op._source_expressions = expressions
+        op._source_options = construction_options
         op._profiler.py_timers.update(r.timings)
 
         # Emit info about how long it took to perform the lowering
@@ -1229,6 +1232,8 @@ class Operator(Callable):
 
     def __getstate__(self):
         state = dict(self.__dict__)
+        state.pop('_source_expressions', None)
+        state.pop('_source_options', None)
 
         if self._lib:
             # The compiled shared-object will be pickled; upon unpickling, it
