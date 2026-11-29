@@ -3,164 +3,224 @@ import pytest
 from sympy import simplify
 
 from devito import (
-    Derivative, Eq, Function, Grid, Operator, TimeFunction, adjoint_derivative, cos,
-    directional_derivative, left, right, sin
+    CELL, Derivative, Eq, Function, Grid, Operator, TimeFunction, adjoint_derivative,
+    directional_derivative, exp, left, right, sin
 )
 
 
-def test_symbolic_directional_derivative():
+def forward_difference(n):
+    """Unit-spacing forward difference with a zero right ghost cell."""
+    return np.eye(n, k=1) - np.eye(n)
+
+
+def operator_matrix(operator, source, target):
+    """Sample a linear Operator on each grid basis vector."""
+    matrix = np.empty((target.data.size, source.data.size))
+    for column, index in enumerate(np.ndindex(source.shape)):
+        source.data[index] = 1
+        operator.apply()
+        matrix[:, column] = target.data.ravel()
+        source.data[index] = 0
+    return matrix
+
+
+def test_tangent_preserves_stencil():
     grid = Grid(shape=(7, 8))
-    u = TimeFunction(name='u', grid=grid, space_order=4)
-    v = TimeFunction(name='v', grid=grid, space_order=4)
-    primal = (u*u).dx(side=left, fd_order=3)
-    tangent = directional_derivative(primal, u, v)
+    u = Function(name='u', grid=grid, space_order=4)
+    du = Function(name='du', grid=grid, space_order=4)
+    expression = (u**2).dx(side=left, fd_order=3).T
+
+    tangent = directional_derivative(expression, u, du)
 
     assert isinstance(tangent, Derivative)
-    assert tangent.side == primal.side
-    assert tangent.fd_order == primal.fd_order
-    assert simplify(tangent.expr - 2*u*v) == 0
-    assert directional_derivative(sin(u)*u.dy, u, v) == cos(u)*v*u.dy + sin(u)*v.dy
+    assert tangent.side == expression.side
+    assert tangent.fd_order == expression.fd_order
+    assert tangent.transpose == expression.transpose
+    assert simplify(tangent.expr - 2*u*du) == 0
 
 
-def test_directional_derivative_operator():
-    grid = Grid(shape=(7, 8))
-    u = Function(name='u', grid=grid, space_order=2, dtype=np.float64)
-    v = Function(name='v', grid=grid, space_order=2, dtype=np.float64)
-    out = Function(name='out', grid=grid, space_order=0, dtype=np.float64)
-    expression = (u**2).dx
-    apply = Operator(Eq(out, expression))
-    apply_tangent = Operator(Eq(out, directional_derivative(expression, u, v)))
-    rng = np.random.default_rng(11)
-    state, direction = rng.standard_normal((2, *grid.shape))
-    v.data[:] = direction
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('wrt', ['u', 'a'])
+def test_pointwise_chain_and_product_rules(dtype, wrt):
+    grid = Grid(shape=(7,))
+    u = Function(name='u', grid=grid, dtype=dtype)
+    a = Function(name='a', grid=grid, dtype=dtype)
+    du = Function(name='du', grid=grid, dtype=dtype)
+    seed = Function(name='seed', grid=grid, dtype=dtype)
+    tangent = Function(name='tangent', grid=grid, dtype=dtype)
+    adjoint = Function(name='adjoint', grid=grid, dtype=dtype)
+    u.data[:] = np.linspace(.4, 1.3, 7)
+    a.data[:] = np.linspace(-.2, .7, 7)
+    du.data[:] = np.linspace(.8, -.1, 7)
+    seed.data[:] = np.linspace(-1.5, 1., 7)
 
-    epsilon = 1e-5
-    u.data[:] = state + epsilon * direction
-    apply()
-    plus = out.data.copy()
-    u.data[:] = state - epsilon * direction
-    apply()
-    minus = out.data.copy()
-
-    u.data[:] = state
-    apply_tangent()
-    np.testing.assert_allclose(out.data, (plus - minus) / (2 * epsilon),
-                               rtol=1e-8, atol=1e-8)
-
-
-@pytest.mark.parametrize('kind', ['pointwise', 'derivative', 'transpose', 'composition'])
-def test_symbolic_adjoint_dot_product(kind):
-    grid = Grid(shape=(13, 11), extent=(12., 10.))
-    kwargs = {'grid': grid, 'space_order': 4, 'dtype': np.float64}
-    u, v, w, jv, jtw = (Function(name=name, **kwargs)
-                        for name in ('u', 'v', 'w', 'jv', 'jtw'))
-    rng = np.random.default_rng(42)
-    for f in (u, v, w):
-        f.data[:] = rng.normal(size=grid.shape)
-
-    if kind == 'pointwise':
-        expression = u**2 + sin(u)
-    elif kind == 'derivative':
-        expression = u.dx(side=left)
-    elif kind == 'transpose':
-        expression = u.dx(side=left).T
+    expression = a*exp(sin(u)) + u**-2
+    if wrt == 'u':
+        field = u
+        derivative = a.data*np.exp(np.sin(u.data))*np.cos(u.data) - 2/u.data**3
     else:
-        expression = (sin(u)*u.dx(side=left)).dy(side=right).T
+        field = a
+        derivative = np.exp(np.sin(u.data))
 
-    reverse = adjoint_derivative(expression, u, w)
-    Operator(Eq(jtw, reverse)).apply()
-    Operator(Eq(jv, directional_derivative(expression, u, v))).apply()
-    np.testing.assert_allclose(np.vdot(jv.data, w.data), np.vdot(v.data, jtw.data),
-                               rtol=1e-12, atol=1e-12)
+    Operator(Eq(tangent, directional_derivative(expression, field, du))).apply()
+    Operator(Eq(adjoint, adjoint_derivative(expression, field, seed))).apply()
 
-    if kind == 'transpose':
-        Operator(Eq(jv, w.dx(side=left))).apply()
-        np.testing.assert_allclose(jtw.data, jv.data, rtol=1e-12, atol=1e-12)
-
-    primal = Operator(Eq(jv, expression))
-    epsilon = 1e-5
-    u.data[:] += epsilon*v.data
-    primal.apply()
-    plus = jv.data.copy()
-    u.data[:] -= 2*epsilon*v.data
-    primal.apply()
-    minus = jv.data.copy()
-    np.testing.assert_allclose(np.vdot((plus - minus)/(2*epsilon), w.data),
-                               np.vdot(v.data, jtw.data), rtol=1e-8, atol=1e-8)
+    np.testing.assert_allclose(tangent.data, derivative*du.data, rtol=2e-6, atol=1e-7)
+    np.testing.assert_allclose(adjoint.data, derivative*seed.data, rtol=2e-6, atol=1e-7)
+    assert directional_derivative(a**2, u, du) == 0
+    assert adjoint_derivative(a**2, u, seed) == 0
 
 
+@pytest.mark.parametrize('transpose', [False, True], ids=['forward', 'transposed'])
+def test_stencil_adjoint_at_domain_edges(transpose):
+    grid = Grid(shape=(7,), extent=(6.,))
+    kwargs = {'grid': grid, 'space_order': 2, 'dtype': np.float64}
+    u = Function(name='u', **kwargs)
+    seed = Function(name='seed', **kwargs)
+    result = Function(name='result', **kwargs)
+    seed.data[:] = np.arange(1., 8.)
+
+    expression = u.dx.T if transpose else u.dx
+    matrix = forward_difference(7)
+    expected = matrix if transpose else matrix.T
+
+    Operator(Eq(result, adjoint_derivative(expression, u, seed))).apply()
+
+    np.testing.assert_allclose(result.data, expected @ seed.data, atol=1e-12)
+
+
+def test_nonlinear_stencil_against_discrete_jacobian():
+    grid = Grid(shape=(7,), extent=(6.,))
+    kwargs = {'grid': grid, 'space_order': 2, 'dtype': np.float64}
+    u = Function(name='u', **kwargs)
+    du = Function(name='du', **kwargs)
+    seed = Function(name='seed', **kwargs)
+    tangent = Function(name='tangent', **kwargs)
+    adjoint = Function(name='adjoint', **kwargs)
+    rng = np.random.default_rng(42)
+    u.data[:] = rng.normal(size=7)
+    du.data[:] = rng.normal(size=7)
+    seed.data[:] = rng.normal(size=7)
+
+    # F(u) = D(u²) + sin(u) Dᵀu.
+    expression = (u**2).dx + sin(u)*u.dx.T
+    d = forward_difference(7)
+    jacobian = (d @ np.diag(2*u.data)
+                + np.diag(np.cos(u.data)*(d.T @ u.data))
+                + np.diag(np.sin(u.data)) @ d.T)
+
+    Operator(Eq(tangent, directional_derivative(expression, u, du))).apply()
+    Operator(Eq(adjoint, adjoint_derivative(expression, u, seed))).apply()
+
+    np.testing.assert_allclose(tangent.data, jacobian @ du.data, atol=1e-12)
+    np.testing.assert_allclose(adjoint.data, jacobian.T @ seed.data, atol=1e-12)
+    np.testing.assert_allclose(np.vdot(tangent.data, seed.data),
+                               np.vdot(du.data, adjoint.data), atol=1e-12)
+
+
+@pytest.mark.parametrize('transpose', [False, True], ids=['forward', 'transposed'])
+def test_cross_derivative_on_3d_grid(transpose):
+    shape = (4, 5, 6)
+    grid = Grid(shape=shape, extent=(3., 4., 5.))
+    kwargs = {'grid': grid, 'space_order': 2, 'dtype': np.float64}
+    u = Function(name='u', **kwargs)
+    seed = Function(name='seed', **kwargs)
+    out = Function(name='out', **kwargs)
+    seed.data[:] = np.random.default_rng(7).normal(size=shape)
+
+    expression = u.dxdz.T if transpose else u.dxdz
+    dx, dz = forward_difference(shape[0]), forward_difference(shape[2])
+    matrix = np.kron(np.kron(dx, np.eye(shape[1])), dz)
+    expected = matrix if transpose else matrix.T
+
+    Operator(Eq(out, adjoint_derivative(expression, u, seed))).apply()
+
+    np.testing.assert_allclose(out.data.ravel(), expected @ seed.data.ravel(), atol=1e-12)
+
+
+@pytest.mark.parametrize('opt', ['noop', 'advanced'])
 @pytest.mark.parametrize('transpose_x,transpose_y', [
     (False, False), (True, False), (False, True), (True, True)
-])
-def test_symbolic_adjoint_matches_discrete_matrix(transpose_x, transpose_y):
+], ids=['dx-dy', 'dxT-dy', 'dx-dyT', 'dxT-dyT'])
+def test_composed_stencils_reverse_order(opt, transpose_x, transpose_y):
     grid = Grid(shape=(5, 6), extent=(4., 5.))
     kwargs = {'grid': grid, 'space_order': 4, 'dtype': np.float64}
-    u, a, w, out, adjoint_out = (Function(name=name, **kwargs)
-                                 for name in ('u', 'a', 'w', 'out', 'adjoint_out'))
-    rng = np.random.default_rng(11)
-    a.data[:] = rng.uniform(.2, 1., size=grid.shape)
-    dx = u.dx(side=left)
-    dx = dx.T if transpose_x else dx
-    dy = (a*dx).dy(side=right)
-    expression = dy.T if transpose_y else dy
+    u = Function(name='u', **kwargs)
+    coefficient = Function(name='coefficient', **kwargs)
+    seed = Function(name='seed', **kwargs)
+    out = Function(name='out', **kwargs)
+    coefficient.data[:] = np.random.default_rng(11).uniform(.2, 1., size=grid.shape)
 
-    # Sample the compiled primal map on every basis vector, including edges.
-    # This reference uses neither symbolic AD nor Devito's transpose to build
-    # the expected adjoint.
-    primal = Operator(Eq(out, expression))
-    adjoint = Operator(Eq(adjoint_out, adjoint_derivative(expression, u, w)))
-    matrix = np.empty((u.data.size, u.data.size))
-    actual = np.empty_like(matrix)
-    for column, index in enumerate(np.ndindex(grid.shape)):
-        u.data[index] = 1
-        primal.apply()
-        matrix[:, column] = out.data.ravel()
-        u.data[index] = 0
+    inner = u.dx(side=left)
+    if transpose_x:
+        inner = inner.T
+    expression = (coefficient*inner).dy(side=right)
+    if transpose_y:
+        expression = expression.T
 
-        w.data[index] = 1
-        adjoint.apply()
-        actual[:, column] = adjoint_out.data.ravel()
-        w.data[index] = 0
+    forward = Operator(Eq(out, expression), opt=opt)
+    reverse = Operator(Eq(out, adjoint_derivative(expression, u, seed)), opt=opt)
+    matrix = operator_matrix(forward, u, out)
+    adjoint = operator_matrix(reverse, seed, out)
 
     assert not np.allclose(matrix, matrix.T)
-    np.testing.assert_allclose(actual, matrix.T, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(adjoint, matrix.T, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.parametrize('nonlinear', [False, True])
-def test_symbolic_adjoint_time_stepping_operator(nonlinear):
-    grid = Grid(shape=(17, 13), extent=(16., 12.))
-    steps = 6
-    state = TimeFunction(name='state', grid=grid, space_order=4, save=steps + 1,
-                         dtype=np.float64)
-    seed = TimeFunction(name='seed', grid=grid, space_order=4, save=steps + 1,
-                        dtype=np.float64)
-    a = Function(name='a', grid=grid, space_order=4, dtype=np.float64)
-    rng = np.random.default_rng(5)
-    initial = rng.normal(size=grid.shape)
-    terminal = rng.normal(size=grid.shape)
-    a.data[:] = rng.uniform(0., .2, size=grid.shape)
-    state.data[0] = initial
-    seed.data[steps] = terminal
+@pytest.mark.parametrize('steps', [1, 6])
+@pytest.mark.parametrize('nonlinear', [False, True], ids=['linear', 'nonlinear'])
+def test_adjoint_trajectory(steps, nonlinear):
+    grid = Grid(shape=(9,), extent=(8.,))
+    kwargs = {'grid': grid, 'space_order': 2, 'dtype': np.float64}
+    u = TimeFunction(name='u', save=steps + 1, **kwargs)
+    seed = TimeFunction(name='seed', save=steps + 1, **kwargs)
+    a = Function(name='a', **kwargs)
+    a.data[:] = np.linspace(.05, .2, 9)
+    u.data[0] = np.linspace(-.7, 1.1, 9)
+    seed.data[steps] = np.linspace(1., -.5, 9)
 
-    slope = state.dx(side=left).T
-    update = state + a*(sin(slope) if nonlinear else slope)
-    forward = Operator(Eq(state.forward, update))
-    backward = Operator(Eq(seed, adjoint_derivative(update, state, seed.forward)))
+    slope = u.dx.T
+    update = u + a*(sin(slope) if nonlinear else slope)
+    forward = Operator(Eq(u.forward, update))
+    reverse = Operator(Eq(seed, adjoint_derivative(update, u, seed.forward)))
+
+    # Build the forward trajectory and each step Jacobian independently.
+    d_transpose = forward_difference(9).T
+    states = np.empty_like(u.data)
+    states[0] = u.data[0]
+    jacobians = []
+    for step in range(steps):
+        slope = d_transpose @ states[step]
+        increment = np.sin(slope) if nonlinear else slope
+        sensitivity = a.data*np.cos(slope) if nonlinear else a.data
+        states[step + 1] = states[step] + a.data*increment
+        jacobians.append(np.eye(9) + np.diag(sensitivity) @ d_transpose)
+
+    expected = np.empty_like(seed.data)
+    expected[steps] = seed.data[steps]
+    for step in reversed(range(steps)):
+        expected[step] = jacobians[step].T @ expected[step + 1]
+
     forward.apply(time_m=0, time_M=steps - 1)
-    backward.apply(time_m=0, time_M=steps - 1)
+    reverse.apply(time_m=0, time_M=steps - 1)
 
-    if not nonlinear:
-        np.testing.assert_allclose(np.vdot(state.data[steps], terminal),
-                                   np.vdot(initial, seed.data[0]), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(u.data, states, atol=1e-12)
+    np.testing.assert_allclose(seed.data, expected, atol=1e-12)
 
-    direction = rng.normal(size=grid.shape)
-    epsilon = 1e-5
-    state.data[0] = initial + epsilon*direction
-    forward.apply(time_m=0, time_M=steps - 1)
-    plus = state.data[steps].copy()
-    state.data[0] = initial - epsilon*direction
-    forward.apply(time_m=0, time_M=steps - 1)
-    minus = state.data[steps].copy()
 
-    np.testing.assert_allclose(np.vdot((plus - minus)/(2*epsilon), terminal),
-                               np.vdot(direction, seed.data[0]), rtol=1e-8, atol=1e-8)
+def test_adjoint_rejects_shifted_input():
+    grid = Grid(shape=(7,))
+    u = TimeFunction(name='u', grid=grid)
+    seed = TimeFunction(name='seed', grid=grid)
+
+    with pytest.raises(NotImplementedError, match='shifted input'):
+        adjoint_derivative(u.forward + u.dx.T, u, seed)
+
+
+def test_adjoint_rejects_staggered_field():
+    grid = Grid(shape=(7,))
+    u = Function(name='u', grid=grid, staggered=CELL)
+    seed = Function(name='seed', grid=grid)
+
+    with pytest.raises(ValueError, match='unstaggered grid'):
+        adjoint_derivative(u.dx, u, seed)
