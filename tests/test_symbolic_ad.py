@@ -3,7 +3,7 @@ import pytest
 from sympy import simplify
 
 from devito import (
-    CELL, Derivative, Eq, Function, Grid, Operator, SparseTimeFunction, TimeFunction,
+    CELL, Derivative, Eq, Function, Grid, Inc, Operator, SparseTimeFunction, TimeFunction,
     adjoint_derivative, adjoint_propagator, adjoint_time_step, diff,
     directional_derivative, exp, left, right, sin
 )
@@ -360,3 +360,67 @@ def test_diff_acoustic_operator_wrt_squared_slowness(kernel):
     assert np.linalg.norm(finite_difference) > 0
     np.testing.assert_allclose(receiver_tangent.data, finite_difference,
                                rtol=1e-5, atol=1e-6)
+
+
+def test_diff_coupled_wavefields():
+    grid = Grid(shape=(7,), dtype=np.float64)
+    u = TimeFunction(name='u', grid=grid, save=6)
+    v = TimeFunction(name='v', grid=grid, save=6)
+    a = Function(name='a', grid=grid)
+    a.data[:] = np.linspace(.1, .2, 7)
+    initial = np.linspace(-.3, .7, 7)
+    u.data[0] = initial
+
+    forward = Operator([Eq(v.forward, v + a*u),
+                        Eq(u.forward, u + sin(v.forward))])
+    tangent = diff(forward, a)
+    tangent.perturbation.data[:] = np.linspace(.1, .5, 7)
+    tangent.apply(time_m=0, time_M=4)
+
+    def run(coefficient):
+        rows = np.zeros((2, 6, 7))
+        u_values, v_values = rows
+        u_values[0] = initial
+        for n in range(5):
+            v_values[n + 1] = v_values[n] + coefficient*u_values[n]
+            u_values[n + 1] = u_values[n] + np.sin(v_values[n + 1])
+        return rows
+
+    perturbation = 1e-6*tangent.perturbation.data
+    expected = (run(a.data + perturbation) - run(a.data - perturbation))/2e-6
+    for field, values in zip((u, v), expected, strict=True):
+        np.testing.assert_allclose(tangent.tangent_fields[field].data, values,
+                                   rtol=1e-8, atol=1e-8)
+
+
+def test_diff_shifted_parameter_through_assignment_and_increment():
+    grid = Grid(shape=(7,), extent=(6.,), dtype=np.float64)
+    x, = grid.dimensions
+    a = Function(name='a', grid=grid, space_order=2)
+    b = Function(name='b', grid=grid, space_order=2)
+    a.data[:] = np.linspace(.4, .8, 7)
+
+    shifted = a.subs(x, x + x.spacing)
+    forward = Operator([Eq(b, shifted), Inc(b, a)])
+    tangent = diff(forward, a**2)
+    tangent.perturbation.data[:] = np.linspace(.2, .5, 7)
+    tangent.apply(x_M=5)
+
+    da = tangent.perturbation.data/(2*a.data)
+    np.testing.assert_allclose(tangent.tangent_fields[b].data[:6], da[:-1] + da[1:])
+
+
+def test_fixed_stencil_weights():
+    grid = Grid(shape=(7,), extent=(6.,), dtype=np.float64)
+    u = Function(name='u', grid=grid, space_order=4)
+    seed = Function(name='seed', grid=grid, space_order=4)
+    out = Function(name='out', grid=grid, space_order=4)
+    seed.data[:] = np.linspace(.3, 1.2, 7)
+    weights = (1, -2, 3, 4, -5)
+    expression = u.dx(weights=weights)
+    matrix = sum(w*np.eye(7, k=i) for i, w in enumerate(weights, start=-2))
+
+    Operator(Eq(out, directional_derivative(expression, u, seed))).apply()
+    np.testing.assert_allclose(out.data, matrix @ seed.data, atol=1e-12)
+    Operator(Eq(out, adjoint_derivative(expression, u, seed))).apply()
+    np.testing.assert_allclose(out.data, matrix.T @ seed.data, atol=1e-12)

@@ -10,11 +10,12 @@ from devito.finite_differences.differentiable import (
 )
 from devito.operations.interpolators import Injection, Interpolation
 from devito.symbolics import (
-    retrieve_derivatives, retrieve_functions, retrieve_indexed, search
+    retrieve_derivatives, retrieve_functions, retrieve_indexed, search, uxreplace
 )
+from devito.tools import as_tuple
 from devito.types.dense import DiscreteFunction, Function, TimeFunction
 from devito.types.dimension import Dimension
-from devito.types.equation import Eq
+from devito.types.equation import Eq, Inc
 from devito.types.sparse import SparseTimeFunction
 
 __all__ = [
@@ -27,15 +28,16 @@ def diff(operator, parameter, *, direction=None):
     """
     Build an Operator that evaluates a forward map and its directional derivative.
 
-    The input Operator must contain a single explicit wavefield update,
-    optionally followed by sparse injections and interpolations. Pass a
+    The input Operator can contain explicit dense assignments and increments,
+    coupled time updates, and sparse injections and interpolations. Pass a
     stationary model Function, or a pointwise reparameterization of one
     such Function, as `parameter`. For instance, the acoustic model's
     squared slowness is `1/vp**2`.
 
     The returned Operator accepts the perturbation through its
     `perturbation` Function and writes the sparse tangents listed in
-    `derivative_outputs`. Initialize the wavefield tangent to zero for
+    `derivative_outputs`. Dense tangents are listed in `tangent_fields`.
+    Initialize the wavefield tangent to zero for
     initial conditions independent of the parameter. If overriding receiver
     coordinates at runtime, supply matching coordinates for the corresponding
     tangent receiver.
@@ -45,12 +47,9 @@ def diff(operator, parameter, *, direction=None):
     if not isinstance(operator, Operator) or not hasattr(operator, '_source_expressions'):
         raise TypeError('Expected a live Devito Operator with its original equations')
 
-    step, *operations = operator._source_expressions
-    if type(step) is not Eq or not isinstance(step.lhs, TimeFunction):
-        raise NotImplementedError('Expected a single explicit wavefield update')
-    wavefield = step.lhs.function
-    if step.lhs != wavefield.forward or step.rhs.has(step.lhs):
-        raise NotImplementedError('Expected an update of the forward time level')
+    operations = operator._source_expressions
+    written = dict.fromkeys(f.function for op in operations for f in _outputs(op))
+    names = {f.name for f in operator.input} | {f.name for f in written}
 
     parameter = sympy.sympify(parameter)
     fields = retrieve_functions(parameter, mode='unique')
@@ -58,62 +57,112 @@ def diff(operator, parameter, *, direction=None):
         raise NotImplementedError('Expected a pointwise parameter of one dense Function')
     field, = fields
     if (not isinstance(field, Function) or field.is_TimeDependent
-            or field is not field.function or field.grid is not wavefield.grid
+            or field is not field.function or field.grid is None
             or not field.staggered.on_node):
-        raise NotImplementedError('Expected a stationary parameter on the wavefield grid')
+        raise NotImplementedError('Expected a stationary parameter on a grid')
+    if field in written:
+        raise ValueError('The differentiated parameter must be an input')
 
     if direction is None:
-        direction = field._rebuild(name=f'd_{field.name}', initializer=None)
-    if (not isinstance(direction, Function) or direction is not direction.function
+        direction = field._rebuild(name=_tangent_name(field, names), initializer=None)
+    elif not isinstance(direction, Function) or direction.name in names:
+        raise ValueError('Expected a perturbation Function with a distinct name')
+    if (direction is not direction.function
             or direction.grid is not field.grid
             or direction.dimensions != field.dimensions
             or direction.shape != field.shape or direction.dtype != field.dtype
             or not direction.staggered.on_node):
         raise ValueError('Expected a perturbation matching the parameter layout')
+    names.add(direction.name)
 
-    slope = _tangent(parameter, field, sympy.S.One)
+    slope = _tangent(parameter, {field: sympy.S.One})
     if slope == 0:
         raise ValueError('Parameter must vary with the underlying field')
 
-    state_tangent = wavefield._rebuild(name=f'd_{wavefield.name}', initializer=None)
-    equations = [step]
-    outputs = {}
-
-    def tangent(expr):
-        expr = _validate_expression(expr, time_levels=True)
-        # Convert a perturbation in the requested parameter to the stored field.
-        return (_tangent(expr, wavefield, state_tangent)
-                + _tangent(expr, field, direction/slope))
-
-    equations.append(step._rebuild(state_tangent.forward, tangent(step.rhs)))
+    tangents = {f: f._rebuild(name=_tangent_name(f, names), initializer=None)
+                for f in written}
+    directions = {**tangents, field: direction/slope}
+    equations = []
     for operation in operations:
         equations.append(operation)
-        if isinstance(operation, Injection):
-            if (operation.field != step.lhs or not operation.increment
-                    or operation.expr.has(step.lhs)):
-                raise NotImplementedError('Expected explicit injection into the update')
-            # Use the original source interpolator and its coordinate data.
-            rhs = tangent(operation.expr)
-            if rhs != 0:
-                equations.append(
-                    operation._rebuild(field=state_tangent.forward, expr=rhs)
-                )
-        elif isinstance(operation, Interpolation):
-            sparse = operation.interpolator.sfunction
-            output = outputs.get(sparse)
-            if output is None:
-                output = sparse._rebuild(name=f'd_{sparse.name}')
-                outputs[sparse] = output
-            equations.append(operation._rebuild(expr=tangent(operation.expr),
-                                                interpolator=output.interpolator))
-        else:
-            raise NotImplementedError('Expected sparse operations after the update')
+        equations.extend(_differentiate(operation, directions))
 
     options = dict(operator._source_options, name=f'{operator.name}Tangent')
     result = Operator(equations, **options)
     result.perturbation = direction
-    result.derivative_outputs = outputs
+    result.derivative_outputs = {
+        f: tangent for f, tangent in tangents.items() if f.is_SparseFunction
+    }
+    result.tangent_fields = {
+        f: tangent for f, tangent in tangents.items() if not f.is_SparseFunction
+    }
     return result
+
+
+def _tangent_name(field, names):
+    name = f'd_{field.name}'
+    while name in names:
+        name = f'_{name}'
+    names.add(name)
+    return name
+
+
+@singledispatch
+def _outputs(operation):
+    raise NotImplementedError(f'Cannot differentiate {type(operation).__name__}')
+
+
+@_outputs.register(Eq)
+def _(operation):
+    if type(operation) not in (Eq, Inc) or not isinstance(operation.lhs, Function):
+        raise NotImplementedError('Expected a dense assignment or increment')
+    return (operation.lhs,)
+
+
+@_outputs.register(Injection)
+def _(operation):
+    return as_tuple(operation.field)
+
+
+@_outputs.register(Interpolation)
+def _(operation):
+    return (operation.interpolator.sfunction,)
+
+
+@singledispatch
+def _differentiate(operation, directions):
+    raise NotImplementedError(f'Cannot differentiate {type(operation).__name__}')
+
+
+@_differentiate.register(Eq)
+def _(operation, directions):
+    # The paired tangent runs after the primal write. Its RHS must still
+    # see the primal values from before that write.
+    if operation.rhs.has(operation.lhs):
+        raise NotImplementedError('An in-place update requires preserving its input')
+    rhs = _tangent(_validate_expression(operation.rhs, time_levels=True), directions)
+    return (operation._rebuild(_tangent(operation.lhs, directions), rhs),)
+
+
+@_differentiate.register(Injection)
+def _(operation, directions):
+    fields = as_tuple(operation.field)
+    exprs = tuple(map(sympy.sympify, as_tuple(operation.expr)))
+    if any(expr.has(f) for expr in exprs for f in fields):
+        raise NotImplementedError('An in-place injection requires preserving its input')
+    rhs = tuple(_tangent(_validate_expression(expr, time_levels=True), directions)
+                for expr in exprs)
+    if operation.increment and all(expr == 0 for expr in rhs):
+        return ()
+    lhs = tuple(_tangent(f, directions) for f in fields)
+    return (operation._rebuild(field=lhs, expr=rhs),)
+
+
+@_differentiate.register(Interpolation)
+def _(operation, directions):
+    output = directions[operation.interpolator.sfunction]
+    rhs = _tangent(_validate_expression(operation.expr, time_levels=True), directions)
+    return (operation._rebuild(expr=rhs, interpolator=output.interpolator),)
 
 
 def directional_derivative(expression, field, direction):
@@ -136,7 +185,7 @@ def directional_derivative(expression, field, direction):
         raise ValueError('Field and direction must share a layout and discretization')
 
     expr = _validate_expression(expression)
-    return _tangent(expr, field, direction)
+    return _tangent(expr, {field: direction})
 
 
 def adjoint_derivative(expression, field, seed):
@@ -328,35 +377,44 @@ def _validate_expression(expr, *, time_levels=False):
         raise ValueError('Pass an unevaluated Devito expression')
 
     for d in retrieve_derivatives(expr, mode='unique'):
-        if d.weights is not None or d._ppsubs:
-            raise NotImplementedError('Expected default weights and no substitutions')
+        if d._ppsubs:
+            raise NotImplementedError('Finite-difference substitutions are unsupported')
+        weights = d.weights
+        if weights is not None and (
+            not isinstance(weights, (tuple, list))
+            or any(not w.is_Number or not w.is_real for w in map(sympy.sympify, weights))
+        ):
+            raise NotImplementedError('Expected fixed real stencil weights')
     return expr
 
 
 @singledispatch
-def _tangent(expr, field, direction):
+def _tangent(expr, directions):
     args = []
     for i, operand in enumerate(expr.args):
-        tangent = _tangent(operand, field, direction)
+        tangent = _tangent(operand, directions)
         if tangent != 0:
             args.append(_partial(expr, i)*tangent)
     return Add(*args)
 
 
 @_tangent.register(DiscreteFunction)
-def _(expr, field, direction):
-    if expr.function != field:
-        return sympy.S.Zero
-    if expr == field:
+def _(expr, directions):
+    field = expr.function
+    direction = directions.get(field, sympy.S.Zero)
+    if expr == field or direction == 0:
         return direction
-    if not isinstance(direction, Function):
-        raise NotImplementedError('Shifted reads of a reparameterized field')
-    return direction._rebuild(*expr.args)
+    if isinstance(direction, DiscreteFunction):
+        return direction._rebuild(*expr.args)
+
+    # A reparameterized perturbation is a pointwise expression. Shift
+    # all of its inputs together when the primal reads a neighbouring cell.
+    return uxreplace(direction, dict(zip(field.indices, expr.indices, strict=True)))
 
 
 @_tangent.register(Derivative)
-def _(expr, field, direction):
-    tangent = _tangent(expr.expr, field, direction)
+def _(expr, directions):
+    tangent = _tangent(expr.expr, directions)
     return expr._rebuild(expr=tangent) if tangent != 0 else tangent
 
 
