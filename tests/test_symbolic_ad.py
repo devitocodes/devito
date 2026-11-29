@@ -424,3 +424,43 @@ def test_fixed_stencil_weights():
     np.testing.assert_allclose(out.data, matrix @ seed.data, atol=1e-12)
     Operator(Eq(out, adjoint_derivative(expression, u, seed))).apply()
     np.testing.assert_allclose(out.data, matrix.T @ seed.data, atol=1e-12)
+
+
+def test_diff_in_place_pointwise_updates():
+    grid = Grid(shape=(7,), dtype=np.float64)
+    a = Function(name='a', grid=grid)
+    b = Function(name='b', grid=grid)
+    a.data[:] = np.linspace(.2, .9, 7)
+    forward = Operator([Eq(b, a**2), Eq(b, sin(b)), Inc(b, a*b)])
+    tangent = diff(forward, a)
+    tangent.perturbation.data[:] = np.linspace(-.2, .5, 7)
+    tangent.apply()
+
+    expected = (np.sin(a.data**2) + (1 + a.data)*np.cos(a.data**2)*2*a.data)
+    np.testing.assert_allclose(tangent.tangent_fields[b].data,
+                               expected*tangent.perturbation.data, atol=1e-12)
+
+
+@pytest.mark.parametrize('stencil', [False, True], ids=['pointwise', 'stencil'])
+def test_adjoint_of_coupled_time_updates(stencil):
+    grid = Grid(shape=(9,), extent=(8.,), dtype=np.float64)
+    kwargs = {'grid': grid, 'space_order': 2, 'time_order': 1, 'save': 7}
+    u = TimeFunction(name='u', **kwargs)
+    v = TimeFunction(name='v', **kwargs)
+    u_adj = TimeFunction(name='u_adj', **kwargs)
+    v_adj = TimeFunction(name='v_adj', **kwargs)
+    a = Function(name='a', grid=grid)
+    a.data[:] = np.linspace(.1, .3, 9)
+    rng = np.random.default_rng(5)
+    u.data[1], v.data[1], u_adj.data[5], v_adj.data[5] = rng.normal(size=(4, 9))
+
+    coupling = v.forward.dx.T if stencil else v.forward
+    updates = [Eq(v.forward, .8*v + a*u.dx),
+               Eq(u.forward, u + .2*coupling - .1*v.dx.T)]
+    reverse = adjoint_time_step(updates, {u: u_adj, v: v_adj})
+    Operator(updates).apply(time_m=1, time_M=5)
+    Operator(reverse).apply(time_m=1, time_M=5)
+
+    output_dot = np.vdot(u.data[6], u_adj.data[5]) + np.vdot(v.data[6], v_adj.data[5])
+    input_dot = np.vdot(u.data[1], u_adj.data[0]) + np.vdot(v.data[1], v_adj.data[0])
+    np.testing.assert_allclose(input_dot, output_dot, rtol=1e-12, atol=1e-12)

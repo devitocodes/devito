@@ -84,7 +84,6 @@ def diff(operator, parameter, *, direction=None):
     directions = {**tangents, field: direction/slope}
     equations = []
     for operation in operations:
-        equations.append(operation)
         equations.extend(_differentiate(operation, directions))
 
     options = dict(operator._source_options, name=f'{operator.name}Tangent')
@@ -136,12 +135,29 @@ def _differentiate(operation, directions):
 
 @_differentiate.register(Eq)
 def _(operation, directions):
-    # The paired tangent runs after the primal write. Its RHS must still
-    # see the primal values from before that write.
-    if operation.rhs.has(operation.lhs):
-        raise NotImplementedError('An in-place update requires preserving its input')
-    rhs = _tangent(_validate_expression(operation.rhs, time_levels=True), directions)
-    return (operation._rebuild(_tangent(operation.lhs, directions), rhs),)
+    lhs = operation.lhs
+    rhs = _validate_expression(operation.rhs, time_levels=True)
+    tangent = operation._rebuild(_tangent(lhs, directions), _tangent(rhs, directions))
+    reads = [f for f in retrieve_functions(rhs, mode='unique')
+             if f.function == lhs.function]
+    if isinstance(lhs, TimeFunction):
+        reads = [f for f in reads if _same_time_slot(lhs, f)]
+    if not reads:
+        return operation, tangent
+
+    # A pointwise overwrite needs the old primal value in its tangent.
+    # Emit the tangent first so both RHSs observe the original cell.
+    if (any(f != lhs for f in reads)
+            or any(d.expr.has(lhs) for d in retrieve_derivatives(rhs, mode='unique'))):
+        raise NotImplementedError('An overlapping stencil update requires saved inputs')
+    return tangent, operation
+
+
+def _same_time_slot(lhs, rhs):
+    shift = (lhs.indices[0] - rhs.indices[0])/lhs.time_dim.spacing
+    if lhs._time_buffering and shift.is_Integer:
+        return int(shift) % lhs._time_size == 0
+    return shift == 0
 
 
 @_differentiate.register(Injection)
@@ -153,16 +169,16 @@ def _(operation, directions):
     rhs = tuple(_tangent(_validate_expression(expr, time_levels=True), directions)
                 for expr in exprs)
     if operation.increment and all(expr == 0 for expr in rhs):
-        return ()
+        return (operation,)
     lhs = tuple(_tangent(f, directions) for f in fields)
-    return (operation._rebuild(field=lhs, expr=rhs),)
+    return operation, operation._rebuild(field=lhs, expr=rhs)
 
 
 @_differentiate.register(Interpolation)
 def _(operation, directions):
     output = directions[operation.interpolator.sfunction]
     rhs = _tangent(_validate_expression(operation.expr, time_levels=True), directions)
-    return (operation._rebuild(expr=rhs, interpolator=output.interpolator),)
+    return operation, operation._rebuild(expr=rhs, interpolator=output.interpolator)
 
 
 def directional_derivative(expression, field, direction):
@@ -277,7 +293,10 @@ def _sparse_weight(expr, operand):
 
 def adjoint_time_step(eq, adjoint):
     """
-    Transpose an explicit, time-invariant linear update `Eq(u.forward, rhs)`.
+    Transpose explicit, time-invariant linear updates of `u.forward`.
+
+    Pass a single equation and adjoint Function, or an ordered sequence of
+    equations and a mapping from forward to adjoint Functions.
 
     The adjoint at the loop time corresponds to the forward update's output
     level. The returned equation writes `adjoint.backward` and includes
@@ -289,13 +308,88 @@ def adjoint_time_step(eq, adjoint):
     several time levels, but spatial reads must be at reference indices
     except for offsets introduced by finite-difference operators.
     """
+    if isinstance(eq, Eq):
+        if not isinstance(eq.lhs, TimeFunction):
+            raise TypeError('Expected an explicit TimeFunction update')
+        result, = _adjoint_time_steps((eq,), {eq.lhs.function: adjoint})
+        return result
+    return _adjoint_time_steps(tuple(eq), adjoint)
+
+
+def _adjoint_time_steps(equations, adjoints):
+    domains = {}
+    reads = {}
+    for eq in equations:
+        field = _validate_time_step(eq, adjoints)
+        if field in domains:
+            raise NotImplementedError('Expected one update for each time field')
+        domains[field] = eq.subdomain
+        reads[field] = retrieve_functions(eq.rhs, mode='unique')
+
+    if domains.keys() != adjoints.keys():
+        raise ValueError('Expected one adjoint field for each forward update')
+
+    seeds = dict(adjoints)
+    equations_by_field = {eq.lhs.function: eq for eq in equations}
+    stages = _reverse_same_step_reads(equations_by_field, reads, seeds)
+    terms = {field: [] for field in adjoints}
+    for field, eq in equations_by_field.items():
+        for access in reads[field]:
+            input_field = access.function
+            if input_field in adjoints and access != input_field.forward:
+                terms[input_field].append(
+                    _time_pullback(eq.rhs, access, seeds[field],
+                                   adjoints[input_field].time_order)
+                )
+
+    return stages + [Eq(adj.backward, Add(*terms[f]), subdomain=domains[f])
+                     for f, adj in adjoints.items()]
+
+
+def _reverse_same_step_reads(equations, reads, seeds):
+    # A forward value written by an earlier equation lives on the grid
+    # domain. Materialize its cotangent there before transposing its update;
+    # inlining through a stencil would lose the intervening zero halo.
+    earlier = set()
+    consumers = {f: [] for f in equations}
+    for field in equations:
+        for access in reads[field]:
+            source = access.function
+            if source in equations and access == source.forward:
+                if source not in earlier:
+                    raise NotImplementedError('Write each new time level before use')
+                consumers[source].append(field)
+        earlier.add(field)
+
+    names = {f.name for f in seeds.values()}
+    names.update(f.name for functions in reads.values() for f in functions)
+    stages = []
+    for field in reversed(equations):
+        if not consumers[field]:
+            continue
+        seed = seeds[field]
+        stage = seed._rebuild(name=_tangent_name(seed, names), initializer=None)
+        terms = [_adjoint_derivative(equations[f].rhs, field.forward, seeds[f],
+                                     time_levels=True) for f in consumers[field]]
+        if any(f.is_TimeDependent and f.function not in seeds.values()
+               for f in retrieve_functions(terms, mode='unique')):
+            raise NotImplementedError('Expected a time-invariant linear update')
+        stages.append(Eq(stage, seed + Add(*terms),
+                         subdomain=equations[field].subdomain))
+        seeds[field] = stage
+    return stages
+
+
+def _validate_time_step(eq, adjoints):
     if type(eq) is not Eq or not isinstance(eq.lhs, TimeFunction):
         raise TypeError('Expected an explicit TimeFunction update')
-    if not isinstance(adjoint, TimeFunction) or adjoint is not adjoint.function:
-        raise TypeError('Expected an adjoint TimeFunction at its reference indices')
 
     field = eq.lhs.function
-    if adjoint == field or adjoint.time_order != field.time_order:
+    adjoint = adjoints[field]
+    if not isinstance(adjoint, TimeFunction) or adjoint is not adjoint.function:
+        raise TypeError('Expected an adjoint TimeFunction at its reference indices')
+    if (adjoint in adjoints or adjoint.time_order != field.time_order
+            or list(adjoints.values()).count(adjoint) != 1):
         raise ValueError('Use a distinct adjoint with matching time order')
     if field.grid is None or adjoint.grid is not field.grid:
         raise ValueError('Expected forward and adjoint fields on the same grid')
@@ -303,7 +397,6 @@ def adjoint_time_step(eq, adjoint):
         raise ValueError('Expected an update of the forward time level')
     if eq.subdomain is not None and eq.subdomain.dimensions != field.grid.dimensions:
         raise NotImplementedError('Expected a full-domain time update')
-
     if eq._implicit_dims or eq.substitutions is not None or eq.interp_mode is not None:
         raise NotImplementedError('Time update equation overrides are unsupported')
 
@@ -311,26 +404,25 @@ def adjoint_time_step(eq, adjoint):
     if any(isinstance(i, Dimension) and i.is_Time for i in operands):
         raise NotImplementedError('Expected a time-invariant linear update')
 
-    reads = retrieve_functions(eq.rhs)
-    if any(f.function == adjoint for f in reads):
-        raise ValueError('The adjoint field already occurs in the forward update')
+    if any(f.function in adjoints.values() for f in retrieve_functions(eq.rhs)):
+        raise ValueError('An adjoint field already occurs in the forward update')
+    return field
 
-    terms = []
-    for access in dict.fromkeys(f for f in reads if f.function == field):
-        if access.indices[1:] != field.indices[1:]:
-            raise NotImplementedError('Expected reference spatial indices')
-        lag = (field.indices[0] - access.indices[0])/field.time_dim.spacing
-        if not lag.is_Integer or lag < 0 or lag >= field.time_order:
-            raise NotImplementedError('Expected a fixed time lag within the buffer')
-        shift = field.indices[0] - access.indices[0]
-        seed = adjoint._rebuild(adjoint.indices[0] + shift, *adjoint.indices[1:])
-        term = _adjoint_derivative(eq.rhs, access, seed, time_levels=True)
-        if any(f.is_TimeDependent and f.function != adjoint
-               for f in retrieve_functions(term, mode='unique')):
-            raise NotImplementedError('Expected a time-invariant linear update')
-        terms.append(term)
 
-    return Eq(adjoint.backward, Add(*terms), subdomain=eq.subdomain)
+def _time_pullback(rhs, access, adjoint, time_order):
+    field = access.function
+    if access.indices[1:] != field.indices[1:]:
+        raise NotImplementedError('Expected reference spatial indices')
+    shift = field.indices[0] - access.indices[0]
+    lag = shift/field.time_dim.spacing
+    if not lag.is_Integer or lag < 0 or lag >= time_order or lag >= adjoint.time_order:
+        raise NotImplementedError('Expected a fixed time lag within the buffer')
+    seed = adjoint._rebuild(adjoint.indices[0] + shift, *adjoint.indices[1:])
+    term = _adjoint_derivative(rhs, access, seed, time_levels=True)
+    if any(f.is_TimeDependent and f.function != adjoint
+           for f in retrieve_functions(term, mode='unique')):
+        raise NotImplementedError('Expected a time-invariant linear update')
+    return term
 
 
 def _adjoint_derivative(expression, field, seed, *, time_levels=False):
