@@ -8,7 +8,7 @@ from conftest import _R, assert_blocking, assert_structure, body0
 from devito import (
     NODE, Buffer, ConditionalDimension, Constant, CustomDimension, DefaultDimension,
     Dimension, Eq, Function, Grid, Inc, Ne, Operator, PrecomputedSparseFunction,
-    SparseFunction, SparseTimeFunction, SubDimension, SubDomain, SubGrid,
+    SpaceDimension, SparseFunction, SparseTimeFunction, SubDimension, SubDomain, SubGrid,
     TensorTimeFunction, TimeFunction, VectorTimeFunction, configuration, diag, div,
     generic_derivative, grad, inner, norm, solve, switchconfig
 )
@@ -1014,6 +1014,24 @@ class TestSparseFunction:
 
 
 class TestOperatorSimple:
+
+    @pytest.mark.parallel(mode=2)
+    def test_grids_on_the_same_ranks(self, mode):
+        """An Operator takes Functions on Grids split over the same ranks."""
+        grids = {}
+        for name, shape, topology in (('f', (8, 8), (2, 1)), ('g', (4, 6), (2, 1)),
+                                      ('h', (4, 6), (1, 2))):
+            dimensions = tuple(SpaceDimension(name=f'{d}{name}') for d in 'xy')
+            grids[name] = Grid(shape=shape, dimensions=dimensions, topology=topology)
+        f, g, h = (Function(name=name, grid=grid) for name, grid in grids.items())
+
+        # `g` is split as `f` is, so it gets the local sizes of its own Grid
+        Operator([Eq(f, 1), Eq(g, f + 1)]).apply()
+        assert np.all(f.data_ro_domain == 1)
+        assert np.all(g.data_ro_domain == 2)
+
+        with pytest.raises(ValueError, match='Multiple Grids'):
+            Operator([Eq(f, 1), Eq(h, 2)]).apply()
 
     @pytest.mark.parallel(mode=[2, 4, 8])
     def test_trivial_eq_1d(self, mode):
