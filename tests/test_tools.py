@@ -1,4 +1,6 @@
 import os
+import stat
+import tempfile
 import time
 
 import numpy as np
@@ -8,7 +10,8 @@ from sympy.abc import a, b, c, d, e
 from devito import Eq, Operator, switchenv
 from devito.tools import (
     CacheInstances, DefaultFrozenDict, UnboundedMultiTuple, UnboundTuple, atomic_write,
-    ctypes_to_cstr, filter_ordered, memoized_meth, toposort, transitive_closure
+    ctypes_to_cstr, filter_ordered, make_tempdir, memoized_meth, toposort,
+    transitive_closure
 )
 from devito.types.basic import Symbol
 
@@ -373,3 +376,41 @@ def test_atomic_write_failure(tmp_path, monkeypatch, operation):
     with pytest.raises(OSError, match='Publication failed'):
         atomic_write(tmp_path/'file', b'contents', mode='wb', overwrite=False)
     assert not list(tmp_path.iterdir())
+
+
+def test_make_tempdir(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+
+    # Created private, and reused when already there
+    tmpdir = make_tempdir('test')
+    assert tmpdir.parent == tmp_path
+    assert stat.S_IMODE(os.lstat(tmpdir).st_mode) == 0o700
+    assert make_tempdir('test') == tmpdir
+
+
+@pytest.mark.parametrize('plant', ['writable', 'symlink', 'file', 'foreign'])
+def test_make_tempdir_untrusted(tmp_path, monkeypatch, plant):
+    """
+    The directory name is predictable, so whatever another user may have
+    planted under that name must be refused rather than used.
+    """
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    target = tmp_path/f'devito-test-uid{os.getuid()}'
+
+    if plant == 'writable':
+        target.mkdir()
+        target.chmod(0o777)
+    elif plant == 'symlink':
+        (tmp_path/'elsewhere').mkdir(mode=0o700)
+        target.symlink_to(tmp_path/'elsewhere')
+    elif plant == 'file':
+        target.touch()
+    else:
+        # Owned by someone else: emulated, as creating it for real needs root
+        target.mkdir(mode=0o700)
+        st = os.lstat(target)
+        fake = os.stat_result(st[:4] + (st.st_uid + 1,) + st[5:])
+        monkeypatch.setattr(os, 'lstat', lambda p: fake)
+
+    with pytest.raises(PermissionError):
+        make_tempdir('test')

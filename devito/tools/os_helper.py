@@ -1,4 +1,5 @@
 import os
+import stat
 from contextlib import suppress
 from pathlib import Path
 from tempfile import gettempdir, mkstemp
@@ -33,7 +34,22 @@ def make_tempdir(prefix=None):
     else:
         name = f'devito-{str(prefix)}-uid{os.getuid()}'
     tmpdir = Path(gettempdir()).joinpath(name)
-    tmpdir.mkdir(parents=True, exist_ok=True)
+    with suppress(FileExistsError):
+        os.mkdir(tmpdir, 0o700)
+
+    # The name is predictable and the OS temporary directory is typically
+    # world-writable, so another user may have created `tmpdir` (or a symlink
+    # with that name) first. Shared objects are loaded from here, so only
+    # accept a real directory that we own and that nobody else can write to
+    st = os.lstat(tmpdir)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or \
+       st.st_mode & 0o022:
+        raise PermissionError(
+            f"Refusing to use `{tmpdir}`: it must be a directory owned by the "
+            "current user and not writable by group or others. Remove it, or "
+            "set TMPDIR to a private directory"
+        )
+
     return tmpdir
 
 
