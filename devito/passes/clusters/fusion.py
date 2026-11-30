@@ -254,12 +254,28 @@ class Fusion(Queue):
             return ClusterGroup(cgroups, prefix)
 
         dag = self._build_dag(cgroups, prefix)
+        position = {cg: n for n, cg in enumerate(cgroups)}
 
         def choose_element(queue, scheduled):
-            if not scheduled or len(queue) == 1:
+            # HaloTouches are drained as soon as ready, so as not to bias the
+            # schedule, and placed afterwards (see `_reinsert_halo_touches`)
+            for e in queue:
+                if e.is_halo_touch:
+                    queue.remove(e)
+                    return e
+
+            if len(queue) == 1:
                 return queue.pop()
 
-            k = self._key(scheduled[-1])
+            try:
+                last = next(i for i in reversed(scheduled) if not i.is_halo_touch)
+            except StopIteration:
+                # Nothing scheduled yet, ensure stability
+                e = min(queue, key=position.get)
+                queue.remove(e)
+                return e
+
+            k = self._key(last)
             m = {i: self._key(i) for i in queue}
 
             # First of all, ensure we preserve the integrity of the current scope
@@ -280,18 +296,25 @@ class Fusion(Queue):
                 choosable = [e for e in candidates if m[e].weak[:i] == k.weak[:i]]
                 try:
                     # Ensure stability
-                    e = min(choosable, key=lambda i: cgroups.index(i))
+                    e = min(choosable, key=position.get)
                 except ValueError:
                     continue
                 queue.remove(e)
                 return e
 
             # Fallback
-            e = min(queue, key=lambda i: cgroups.index(i))
+            e = min(queue, key=position.get)
             queue.remove(e)
             return e
 
-        return ClusterGroup(dag.topological_sort(choose_element), prefix)
+        processed = dag.topological_sort(choose_element)
+
+        hts = [cg for cg in cgroups if cg.is_halo_touch]
+        if hts:
+            processed = [cg for cg in processed if not cg.is_halo_touch]
+            processed = _reinsert_halo_touches(processed, hts, dag)
+
+        return ClusterGroup(processed, prefix)
 
     def _build_dag(self, cgroups, prefix):
         """
@@ -328,6 +351,57 @@ class Fusion(Queue):
                     dag.add_edge(cg0, cg1)
 
         return dag
+
+
+def _reinsert_halo_touches(cgroups, hts, dag):
+    """
+    Insert the HaloTouches `hts`, kept out of the topological sorting, into the
+    sorted `cgroups`. Each goes after its predecessors and before its earliest
+    successor in `dag`, without leaving the run of loop nests sharing loops with
+    the latter, at the gap splitting the fewest shared loops. E.g., `HT(v)` goes
+    ahead of `u v`, rather than between `u` and `v`, so that these may still fuse.
+    """
+    def nshared(g):
+        # The number of loops shared across the gap ahead of `cgroups[g]`
+        if g == 0 or g == len(cgroups):
+            return 0
+        n = 0
+        for i, j in zip(cgroups[g-1][-1].ispace, cgroups[g][0].ispace, strict=False):
+            if i != j:
+                break
+            n += 1
+        return n
+
+    index = {cg: n for n, cg in enumerate(cgroups)}
+
+    preds = defaultdict(list)
+    for i, j in dag.edges:
+        preds[j].append(i)
+
+    # The edges of `dag` follow the original order, so the earliest successors
+    # are found in reverse order, and the HaloTouches placed in order
+    hi = {}
+    for h in reversed(hts):
+        hi[h] = min((index[i] if i in index else hi[i] for i in dag.graph[h]),
+                    default=len(cgroups))
+
+    slots = {}
+    for h in hts:
+        lo = max((index[i] + 1 if i in index else slots[i] for i in preds[h]),
+                 default=0)
+
+        start = hi[h]
+        while start > lo and nshared(start) > len(h[0].ispace):
+            start -= 1
+
+        slots[h] = min(range(start, hi[h] + 1), key=lambda g: (nshared(g), g))
+
+    processed = []
+    for n in range(len(cgroups) + 1):
+        processed.extend(h for h in hts if slots[h] == n)
+        processed.extend(cgroups[n:n+1])
+
+    return processed
 
 
 @timed_pass()

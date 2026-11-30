@@ -417,6 +417,51 @@ class TestSubDomainScheduling:
         for v, v_ref in states:
             np.testing.assert_allclose(v.data, v_ref.data)
 
+    def test_topofuse_subdomain_order(self):
+        """
+        Ensure topofusion of independent equations over SubDomains does not depend
+        on their order, e.g. is not prevented by the HaloTouches of halo reads.
+        """
+
+        class Side(SubDomain):
+
+            def __init__(self, side, **kwargs):
+                self.side = side
+                super().__init__(**kwargs)
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: x, y: (self.side, 4)}
+
+        grid = Grid(shape=(16, 16))
+        sd0 = Side('left', name='sd0', grid=grid)
+        sd1 = Side('right', name='sd1', grid=grid)
+
+        f = Function(name='f', grid=grid, space_order=2)
+        g = Function(name='g', grid=grid, space_order=2)
+        f.data[:] = np.arange(f.data.size, dtype=grid.dtype).reshape(f.data.shape)
+        g.data[:] = np.sin(f.data)
+
+        u = TimeFunction(name='u', grid=grid)
+        v = TimeFunction(name='v', grid=grid)
+        u0, u1 = (Eq(u.forward, f.dx, subdomain=sd) for sd in (sd0, sd1))
+        v0, v1 = (Eq(v.forward, g.dx, subdomain=sd) for sd in (sd0, sd1))
+
+        results = []
+        for eqns in ([u0, v0, u1, v1], [u0, u1, v0, v1]):
+            op = Operator(eqns, opt=('topofuse', {'openmp': False}))
+
+            # `u0, v0` and `u1, v1` fuse, whatever the order
+            assert len(retrieve_iteration_tree(op)) == 2
+
+            u.data[:] = 0
+            v.data[:] = 0
+            op(time_M=1)
+            results.append((u.data.copy(), v.data.copy()))
+
+        for i, j in zip(*results, strict=True):
+            np.testing.assert_allclose(i, j)
+
 
 class TestMultiSubDomain:
 

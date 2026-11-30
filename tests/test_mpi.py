@@ -1800,6 +1800,63 @@ class TestCodeGeneration:
 
         check_halo_exchanges(op, 2, 2)
 
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_haloupdate_subdomain_order(self, mode):
+        """
+        Ensure the halo exchanges remain correct when topofusion reorders
+        independent equations over SubDomains.
+        """
+
+        class Side(SubDomain):
+
+            def __init__(self, side, **kwargs):
+                self.side = side
+                super().__init__(**kwargs)
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: x, y: (self.side, 4)}
+
+        grid = Grid(shape=(16, 16))
+        sd0 = Side('left', name='sd0', grid=grid)
+        sd1 = Side('right', name='sd1', grid=grid)
+
+        p, q, u, v = (TimeFunction(name=i, grid=grid, space_order=2)
+                      for i in ('p', 'q', 'u', 'v'))
+
+        # `p` and `q` are written at every step, so their halo exchanges survive
+        eqns = [Eq(p.forward, p + 1), Eq(q.forward, 2*q)]
+        u0, u1 = (Eq(u.forward, u + p.dx, subdomain=sd) for sd in (sd0, sd1))
+        v0, v1 = (Eq(v.forward, v + q.dx, subdomain=sd) for sd in (sd0, sd1))
+
+        def run(eqns, opt):
+            for f in (p, q, u, v):
+                f.data[:] = 0
+            ramp = np.arange(grid.shape[0], dtype=grid.dtype)
+            p.data[0] = ramp[:, None]**2
+            q.data[0] = 1 + ramp[:, None]
+
+            op = Operator(eqns, opt=opt)
+            op(time_M=3)
+
+            return op, [np.array(f.data) for f in (p, q, u, v)]
+
+        # Without topofusion, as reference
+        _, reference = run(eqns + [u0, v0, u1, v1], 'noop')
+
+        R = 1e-07
+        ops = []
+        for order in ([u0, v0, u1, v1], [u0, u1, v0, v1]):
+            op, results = run(eqns + order, 'advanced')
+            for i, j in zip(results, reference, strict=True):
+                assert np.allclose(i, j, rtol=R)
+            ops.append(op)
+
+        op0, op1 = ops
+        assert len(retrieve_iteration_tree(op0)) == len(retrieve_iteration_tree(op1))
+        assert len(FindNodes(HaloUpdateCall).visit(op0)) == \
+            len(FindNodes(HaloUpdateCall).visit(op1))
+
     @pytest.mark.parallel(mode=1)
     def test_merge_haloupdate_if_diff_locindices(self, mode):
         grid = Grid(shape=(101, 101))
