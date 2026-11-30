@@ -1,6 +1,6 @@
 """
-Tests of the CurvilinearGrid: its maps, derivatives, transposes and
-resampling.
+Tests of the CurvilinearGrid: its maps, derivatives, transposes, SparseFunctions
+and resampling.
 """
 
 import pickle
@@ -10,13 +10,12 @@ import pytest
 
 from devito import (
     CurvilinearGrid, CurvilinearMap, Derivative, Eq, Function, Grid, Inc, MeshMap,
-    Operator, SubDomain, TerrainFollowing, resample
+    Operator, SparseFunction, SubDomain, TerrainFollowing, resample
 )
 from devito.mpi import MPI
 from devito.types.grid import MappedGrid
 
 EXTENT = (1000., 800.)
-
 
 # The wavenumbers of the analytic field `wave`
 KX, KZ = 2*np.pi/400., 2*np.pi/500.
@@ -664,6 +663,39 @@ class TestDerivatives:
             assert dot_test(forward, back, w, u) < 1e-12
 
 
+class TestSparse:
+
+    def test_interpolation(self):
+        """
+        Interpolation is exact for a field linear in the computational
+        coordinates.
+        """
+        grid = sine_grid(41)
+        xi, eta = np.meshgrid(*[float(h)*np.arange(n) for h, n in
+                                zip(grid.spacing, grid.shape, strict=True)],
+                              indexing='ij')
+        f = Function(name='f', grid=grid, space_order=8)
+        f.data[:] = 2*xi - 3*eta + 1
+        points = np.random.default_rng(3).uniform(100., 700., (10, 2))
+        s = SparseFunction(name='s', grid=grid, npoint=10, coordinates=points)
+        Operator(s.interpolate(expr=f)).apply()
+        computational = grid.to_computational(points)
+        exact = 2*computational[:, 0] - 3*computational[:, 1] + 1
+        assert np.allclose(s.data, exact, rtol=0, atol=1e-10)
+
+    def test_injection(self):
+        """Injection is the transpose of interpolation, weighted by the Jacobian."""
+        grid = sine_grid(41)
+        u = random_field('u', grid, 1)
+        v = Function(name='v', grid=grid, space_order=8)
+        points = np.random.default_rng(3).uniform(200., 600., (10, 2))
+        s, r = (SparseFunction(name=n, grid=grid, npoint=10, coordinates=points)
+                for n in 'sr')
+        r.data[:] = np.random.default_rng(4).standard_normal(10)
+        Operator(s.interpolate(expr=u) + r.inject(field=v, expr=r)).apply()
+        assert np.isclose(np.dot(s.data, r.data), weighted(v, u), rtol=1e-12)
+
+
 def cartesian_linear(grid, staggered=False, comm=None):
     """A Cartesian Function over `grid`, linear in the physical coordinates."""
     cartesian = Grid(shape=(41, 61), extent=(1000., 1200.), origin=(0., -200.),
@@ -780,6 +812,24 @@ class TestMPI:
         f = Function(name='f', grid=grid, space_order=0)
         with pytest.raises(ValueError, match='other ranks'):
             resample(f, cartesian_linear(grid, comm=half))
+
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_sparse(self, mode):
+        """Interpolation and injection under MPI match the serial ones."""
+        results = []
+        points = np.random.default_rng(3).uniform(100., 700., (10, 2))
+        for comm in (MPI.COMM_WORLD, MPI.COMM_SELF):
+            grid = sine_grid(41, comm=comm)
+            u = field('u', grid)
+            v = Function(name='v', grid=grid, space_order=8)
+            s, r = (SparseFunction(name=n, grid=grid, npoint=10, coordinates=points)
+                    for n in 'sr')
+            r.data[:] = np.arange(10.)
+            Operator(s.interpolate(expr=u) + r.inject(field=v, expr=r)).apply()
+            results.append((s.data_gather(), v.data_gather()))
+        if results[0][1] is not None:
+            for parallel, serial in zip(*results, strict=True):
+                assert np.allclose(parallel, serial, rtol=1e-12, atol=1e-12)
 
     @pytest.mark.parallel(mode=[2, 4])
     def test_mesh_map(self, mode):
