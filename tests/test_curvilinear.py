@@ -1,5 +1,5 @@
 """
-Tests of the CurvilinearGrid: its maps.
+Tests of the CurvilinearGrid: its maps, derivatives and transposes.
 """
 
 import pickle
@@ -8,12 +8,16 @@ import numpy as np
 import pytest
 
 from devito import (
-    CurvilinearGrid, CurvilinearMap, Eq, Function, Grid, MeshMap, Operator,
-    TerrainFollowing
+    CurvilinearGrid, CurvilinearMap, Derivative, Eq, Function, Grid, Inc, MeshMap,
+    Operator, SubDomain, TerrainFollowing
 )
 from devito.mpi import MPI
 
 EXTENT = (1000., 800.)
+
+
+# The wavenumbers of the analytic field `wave`
+KX, KZ = 2*np.pi/400., 2*np.pi/500.
 
 
 def sine_surface(x):
@@ -39,6 +43,40 @@ def hill_grid(n, order=4):
                            mapping=TerrainFollowing(hill_surface, order=order))
 
 
+def wave(x, z):
+    """An analytic field of the physical coordinates."""
+    return np.sin(KX*x)*np.cos(KZ*z)
+
+
+def wave_dx(x, z):
+    return KX*np.cos(KX*x)*np.cos(KZ*z)
+
+
+def wave_dy(x, z):
+    return -KZ*np.sin(KX*x)*np.sin(KZ*z)
+
+
+def wave_dx2(x, z):
+    return -KX**2*wave(x, z)
+
+
+def wave_dy2(x, z):
+    return -KZ**2*wave(x, z)
+
+
+def wave_dxdy(x, z):
+    return -KX*KZ*np.cos(KX*x)*np.sin(KZ*z)
+
+
+def wave_laplace(x, z):
+    return -(KX**2 + KZ**2)*wave(x, z)
+
+
+# The exact derivatives of `wave`, keyed by the name of the derivative
+DERIVATIVES = {'dx': wave_dx, 'dy': wave_dy, 'dx2': wave_dx2, 'dy2': wave_dy2,
+               'dxdy': wave_dxdy, 'laplace': wave_laplace}
+
+
 def physical(grid, staggered=()):
     """The physical coordinates of the domain points of `grid`."""
     vectors = [float(o) + float(h)*(np.arange(n) + (.5 if d in staggered else 0.))
@@ -49,11 +87,39 @@ def physical(grid, staggered=()):
     return [p.reshape(grid.shape) for p in grid.to_physical(points).T]
 
 
+def field(name, grid, staggered=(), values=wave):
+    """A Function set to `values`, a function of the physical coordinates."""
+    f = Function(name=name, grid=grid, space_order=8, staggered=staggered or None)
+    f.data[:] = values(*physical(grid, staggered))
+    return f
+
+
 def random_field(name, grid, seed, staggered=None, space_order=8):
     """A Function of random values on the whole domain."""
     f = Function(name=name, grid=grid, space_order=space_order, staggered=staggered)
     f.data[:] = np.random.default_rng(seed).uniform(-1, 1, f.shape)
     return f
+
+
+def weighted(f, g):
+    """
+    Return `sum(J f g)`, the inner product weighted by the Jacobian at the
+    points of `f`.
+    """
+    grid = f.grid
+    location = {d: f.indices_ref[d] for d in grid.dimensions}
+    j = Function(name=f'j_{f.name}', grid=grid, space_order=8, staggered=f.staggered)
+    Operator(Eq(j, grid.jacobian_at(location))).apply()
+    return np.sum(np.asarray(j.data)*np.asarray(f.data)*np.asarray(g.data))
+
+
+def dot_test(forward, back, w, u):
+    """The relative error of the dot test of `forward` and `back`."""
+    fu = Function(name='fu', grid=w.grid, space_order=8, staggered=w.staggered)
+    tw = Function(name='tw', grid=w.grid, space_order=8, staggered=u.staggered)
+    Operator([Eq(fu, forward), Eq(tw, back)]).apply()
+    lhs, rhs = weighted(fu, w), weighted(tw, u)
+    return abs(lhs - rhs)/abs(lhs)
 
 
 def term_values(term):
@@ -64,6 +130,35 @@ def term_values(term):
 def order_of(errors):
     """The order of convergence of `errors` at n = 41 and 81."""
     return np.log2(errors[0]/errors[1])
+
+
+class Top(SubDomain):
+    """The first row of the grid."""
+
+    name = 'top'
+
+    def define(self, dimensions):
+        x, y = dimensions
+        return {x: x, y: ('left', 1)}
+
+
+class Rows(SubDomain):
+    """All rows of the grid except 15 at each end of the vertical Dimension."""
+
+    name = 'rows'
+
+    def define(self, dimensions):
+        x, y = dimensions
+        return {x: x, y: ('middle', 15, 15)}
+
+
+class Middle(SubDomain):
+    """The grid without its 10 outer nodes along each Dimension."""
+
+    name = 'middle'
+
+    def define(self, dimensions):
+        return {d: ('middle', 10, 10) for d in dimensions}
 
 
 class Folded(CurvilinearMap):
@@ -275,6 +370,298 @@ class TestMaps:
         assert np.allclose(copy.metrics[copied].data, grid.metrics[key].data)
 
 
+class TestDerivatives:
+
+    @pytest.mark.parametrize('name', sorted(DERIVATIVES))
+    def test_convergence(self, name):
+        """Physical derivatives at the nodes converge at the order of the stencils."""
+        errors = []
+        for n in (41, 81):
+            grid = sine_grid(n)
+            u = field('u', grid)
+            out = Function(name='out', grid=grid, space_order=8)
+            Operator(Eq(out, getattr(u, name))).apply()
+            exact = DERIVATIVES[name](*physical(grid))
+            errors.append(np.abs(out.data - exact)[10:-10, 10:-10].max())
+        assert order_of(errors) > 5.5
+
+    @pytest.mark.parametrize('name', ['dx', 'dy'])
+    def test_staggered_convergence(self, name):
+        """A derivative from the nodes to the half points converges at its order."""
+        errors = []
+        for n in (41, 81):
+            grid = sine_grid(n)
+            dim = grid.dimensions[name == 'dy']
+            u = field('u', grid)
+            out = Function(name='out', grid=grid, space_order=8, staggered=dim)
+            Operator(Eq(out, getattr(u, name)(x0=dim + dim.spacing/2))).apply()
+            exact = DERIVATIVES[name](*physical(grid, (dim,)))
+            errors.append(np.abs(out.data - exact)[10:-10, 10:-10].max())
+        assert order_of(errors) > 5.5
+
+    def test_compact_second_derivative(self):
+        """A mixed second derivative has a compact stencil."""
+        grid = sine_grid(21)
+        x, y = grid.dimensions
+        u = Function(name='u', grid=grid, space_order=8)
+        reads = [a for a in u.dxdy.evaluate.atoms(Function) if a.function is u]
+        for d in (x, y):
+            assert max(abs((a.indices[d] - d)/d.spacing) for a in reads) == 4
+
+    def test_staggered_pair(self):
+        """
+        The pair `u.dx(x0=x + h_x/2).dx(x0=x - h_x/2)` converges to the second
+        derivative.
+        """
+        errors = []
+        for n in (41, 81):
+            grid = sine_grid(n)
+            x = grid.dimensions[0]
+            u = field('u', grid)
+            out = Function(name='out', grid=grid, space_order=8)
+            pair = u.dx(x0=x + x.spacing/2).dx(x0=x - x.spacing/2)
+            Operator(Eq(out, pair)).apply()
+            exact = DERIVATIVES['dx2'](*physical(grid))
+            errors.append(np.abs(out.data - exact)[10:-10, 10:-10].max())
+        assert order_of(errors) > 5.5
+
+    def test_computational(self):
+        """
+        A derivative along a computational Dimension is the derivative of a
+        Grid.
+        """
+        grid = sine_grid(21)
+        _, eta = grid.computational_dimensions
+        cartesian = Grid(shape=(21, 21), extent=EXTENT, dtype=np.float64)
+        u, v = (Function(name=n, grid=g, space_order=8)
+                for n, g in (('u', grid), ('v', cartesian)))
+        u.data[:] = v.data[:] = np.random.default_rng(1).uniform(size=(21, 21))
+        out, ref = (Function(name=n, grid=g, space_order=8)
+                    for n, g in (('out', grid), ('ref', cartesian)))
+        Operator([Eq(out, u.diff(eta)), Eq(ref, v.dy)]).apply()
+        assert np.allclose(out.data, ref.data, rtol=0, atol=1e-12)
+
+    def test_flat_is_cartesian(self):
+        """On a flat map, the derivatives are the same as on a Grid."""
+        flat = CurvilinearGrid(shape=(11, 11), extent=(100., 100.),
+                               mapping=TerrainFollowing(np.zeros(11)))
+        cartesian = Grid(shape=(11, 11), extent=(100., 100.), dimensions=flat.dimensions)
+        x, y = flat.dimensions
+        u, v = (Function(name='u', grid=g, space_order=4, staggered=x)
+                for g in (flat, cartesian))
+        half = {x: x + x.spacing/2, y: y + y.spacing/2}
+        for a, b in [(u.dx, v.dx), (u.dx2, v.dx2), (u.dxdy, v.dxdy),
+                     (u.laplace, v.laplace), (u.dx(x0={x: x}), v.dx(x0={x: x})),
+                     (u.dy(x0={x: x, y: y + y.spacing/2}),
+                      v.dy(x0={x: x, y: y + y.spacing/2})),
+                     (u.dx(x0={x: x}).T, v.dx(x0={x: x}).T), (u.dy2.T, v.dy2.T),
+                     ((u.dx(x0=half)*u.dy(x0=half)).dx,
+                      (v.dx(x0=half)*v.dy(x0=half)).dx)]:
+            assert str(a.evaluate) == str(b.evaluate)
+
+    @pytest.mark.parametrize('case', ['dx', 'dy', 'dx2', 'dy2', 'dxdy', 'nested',
+                                      'half', 'interpolation', 'across', 'across y'])
+    def test_transpose(self, case):
+        """`.T` is the adjoint in the inner product weighted by the Jacobian."""
+        grid = sine_grid(41)
+        x, y = grid.dimensions
+        hx, hy = x.spacing, y.spacing
+        u, w = random_field('u', grid, 1), random_field('w', grid, 2)
+        vx = random_field('vx', grid, 3, staggered=x)
+        uy = random_field('uy', grid, 4, staggered=y)
+        vxy = random_field('vxy', grid, 5, staggered=(x, y))
+        forward, back, ww, uu = {
+            'dx': (u.dx, w.dx.T, w, u),
+            'dy': (u.dy, w.dy.T, w, u),
+            'dx2': (u.dx2, w.dx2.T, w, u),
+            'dy2': (u.dy2, w.dy2.T, w, u),
+            'dxdy': (u.dxdy, w.dxdy.T, w, u),
+            'nested': (u.dx.dy, w.dy.T.dx.T, w, u),
+            'half': (u.dx(x0={x: x + hx/2}), vx.dx(x0={x: x}).T, vx, u),
+            'interpolation': (u.diff((x, 0), x0={x: x + hx/2}),
+                              vx.diff((x, 0), x0={x: x}).T, vx, u),
+            'across': (uy.dx(x0={x: x + hx/2}), vxy.dx(x0={x: x}).T, vxy, uy),
+            'across y': (vx.dy(x0={y: y + hy/2}), vxy.dy(x0={y: y}).T, vxy, vx),
+        }[case]
+        assert dot_test(forward, back, ww, uu) < 1e-12
+
+    def test_transpose_held(self):
+        """The transpose of a flux derivative is exact."""
+        grid = sine_grid(41)
+        x = grid.dimensions[0]
+        b, u = random_field('b', grid, 1), random_field('u', grid, 2)
+        forward = (b*u.dx(x0={x: x + x.spacing/2})).dx(x0={x: x - x.spacing/2})
+        q = random_field('q', grid, 4)
+        back = (b*q.dx(x0={x: x - x.spacing/2}).T).dx(x0={x: x + x.spacing/2}).T
+        assert dot_test(forward, back, q, u) < 1e-12
+
+    def test_fd_indices(self):
+        """One-sided `fd_indices` on the first row converge at their order."""
+        errors = []
+        for n in (41, 81):
+            grid = sine_grid(n)
+            _, eta = grid.computational_dimensions
+            u = field('u', grid)
+            out = Function(name='out', grid=grid, space_order=8)
+            top = Top(grid=grid)
+            Operator(Eq(out, u.dx(fd_indices={eta: (0, 1, 2)}), subdomain=top)).apply()
+            exact = DERIVATIVES['dx'](*physical(grid))[:, 0]
+            errors.append(np.abs(out.data[10:-10, 0] - exact[10:-10]).max())
+        assert order_of(errors) > 1.8
+
+    def test_derivative_of_interpolation(self):
+        """
+        A derivative of an interpolation is that of a Function holding it, its `x0`
+        read from where the interpolation is indexed along its Dimension and from
+        where it is along the other.
+        """
+        grid = sine_grid(41)
+        x, y = grid.dimensions
+        hx = x.spacing
+        s = random_field('s', grid, 0, staggered=(x, y))
+        held = Function(name='held', grid=grid, space_order=8)
+        interpolation = Derivative(s, (x, 0), (y, 0), x0={x: x, y: y}, fd_order=(2, 2))
+        out, expected = (Function(name=n, grid=grid, space_order=8, staggered=x)
+                         for n in ('out', 'expected'))
+        Operator(Eq(held, interpolation))()
+        Operator([Eq(out, interpolation.dx(x0={x: x + hx, y: y})),
+                  Eq(expected, held.dx(x0={x: x + hx/2, y: y}))])()
+        inner = (slice(10, -10), slice(10, -10))
+        assert np.allclose(out.data[inner], expected.data[inner], rtol=0, atol=1e-10)
+
+    def test_weights_cross_term(self):
+        """Weights given for `eta` apply to the `eta` term of `u.dx`."""
+        grid = sine_grid(21)
+        _, eta = grid.computational_dimensions
+        u = field('u', grid)
+        top = Top(grid=grid)
+        outs = [Function(name=f'out{k}', grid=grid, space_order=8) for k in range(3)]
+        derivatives = [u.dx(fd_indices={eta: (0, 1, 2)}, weights=w)
+                       for w in (None, {eta: (-1.5, 2., -.5)}, {eta: (-3., 4., -1.)})]
+        Operator([Eq(o, d, subdomain=top)
+                  for o, d in zip(outs, derivatives, strict=True)]).apply()
+        taylor, given, doubled = (o.data[10:-10, 0] for o in outs)
+        assert np.allclose(given, taylor, rtol=1e-6)
+        assert not np.allclose(doubled, taylor, rtol=1e-2)
+
+    def test_weights_interpolated(self):
+        """A transposed derivative with weights cannot also interpolate."""
+        grid = sine_grid(21)
+        x, y = grid.dimensions
+        u = Function(name='u', grid=grid, space_order=4)
+        derivative = u.dy(x0={x: x + x.spacing/2, y: y + y.spacing/2}, weights=(-1, 1))
+        with pytest.raises(NotImplementedError, match='weights'):
+            derivative.T.evaluate  # noqa: B018
+
+    def test_weights_split(self):
+        """A derivative split into lower orders cannot keep its weights."""
+        grid = sine_grid(21)
+        x, _ = grid.dimensions
+        u = Function(name='u', grid=grid, space_order=4)
+        derivative = u.diff(x, 3, weights=(-.5, 1, 0, -1, .5))
+        with pytest.raises(NotImplementedError, match='weights'):
+            derivative.evaluate  # noqa: B018
+
+    def test_subdomain_function(self):
+        """
+        A Function on a SubDomain gets the same physical derivative as on the
+        whole grid.
+        """
+        grid = sine_grid(41)
+        middle = Middle(grid=grid)
+        u = field('u', grid)
+        a = Function(name='a', grid=middle, space_order=8)
+        a.data[:] = np.asarray(u.data)[10:-10, 10:-10]
+        out = Function(name='out', grid=middle, space_order=8)
+        ref = Function(name='ref', grid=grid, space_order=8)
+        Operator([Eq(out, a.dx), Eq(ref, u.dx)]).apply()
+        assert np.allclose(out.data[4:-4, 4:-4], ref.data[14:-14, 14:-14],
+                           rtol=0, atol=1e-12)
+
+    def test_halo_zero(self):
+        """With `halo=0`, the argument is zero outside the SubDomain."""
+        grid = sine_grid(41)
+        x, y = grid.dimensions
+        rows = Rows(grid=grid)
+        g = random_field('g', grid, 1, staggered=x)
+        g_zero = Function(name='g_zero', grid=grid, space_order=8, staggered=x)
+        g_zero.data[:, 15:-15] = g.data[:, 15:-15]
+        out, ref = (Function(name=n, grid=grid, space_order=8) for n in ('out', 'ref'))
+        Operator([Eq(out, g.dx(x0={x: x}, halo=0), subdomain=rows),
+                  Eq(ref, g_zero.dx(x0={x: x}))]).apply()
+        assert np.linalg.norm(ref.data) > 0
+        assert np.allclose(out.data, ref.data, rtol=0, atol=1e-12)
+
+    @pytest.mark.parametrize('staggered', [(), ('x',), ('y',), ('x', 'y')])
+    @pytest.mark.parametrize('along', ['x', 'y'])
+    def test_halo_zero_transpose(self, staggered, along):
+        """`.T` with `halo=0` is the adjoint on a SubDomain of rows."""
+        grid = sine_grid(41)
+        dims = {d.name: d for d in grid.dimensions}
+        dim = dims[along]
+        source = tuple(dims[d] for d in staggered)
+        target = tuple(sorted(set(source) ^ {dim}, key=grid.dimensions.index))
+        rows = Rows(grid=grid)
+        u = random_field('u', grid, 1, staggered=source or None)
+        a = random_field('a', grid, 2, staggered=target or None)
+        fu = Function(name='fu', grid=grid, space_order=8, staggered=target or None)
+        ta = Function(name='ta', grid=grid, space_order=8, staggered=source or None)
+        to = dim + dim.spacing/2 if dim in target else dim
+        Operator([Eq(fu, u.diff(dim, x0={dim: to}), subdomain=rows),
+                  Inc(ta, a.diff(dim, x0={dim: 2*dim - u.indices_ref[dim]}, halo=0).T,
+                      subdomain=rows)]).apply()
+        lhs, rhs = weighted(fu, a), weighted(ta, u)
+        assert abs(lhs - rhs) < 1e-12*abs(lhs)
+
+    def test_rsfd(self):
+        """A rotated staggered derivative converges; its transpose is refused."""
+        errors = []
+        for n in (41, 81):
+            grid = sine_grid(n)
+            x, y = grid.dimensions
+            u = field('u', grid)
+            centers = {x: x + x.spacing/2, y: y + y.spacing/2}
+            out = Function(name='out', grid=grid, space_order=8, staggered=(x, y))
+            Operator(Eq(out, u.dx(method='RSFD', x0=centers))).apply()
+            exact = wave_dx(*physical(grid, (x, y)))
+            errors.append(np.abs(out.data - exact)[10:-10, 10:-10].max())
+        assert order_of(errors) > 5.5
+        with pytest.raises(NotImplementedError, match='rotated'):
+            u.dx(method='RSFD', x0=centers).T.evaluate  # noqa: B018
+
+    def test_sum(self):
+        """A sum of Functions at different points is differentiated term by term."""
+        grid = sine_grid(41)
+        x, y = grid.dimensions
+        u, w = field('u', grid), field('w', grid, staggered=(x,))
+        whole, parts = (Function(name=n, grid=grid, space_order=8) for n in 'ab')
+        Operator([Eq(whole, (u + w).dy(x0={x: x})),
+                  Eq(parts, u.dy(x0={x: x}) + w.dy(x0={x: x}))]).apply()
+        assert np.allclose(whole.data, parts.data, rtol=0, atol=1e-12)
+
+    def test_3d(self):
+        """In 3D, the Laplacian converges and the transposes are exact."""
+        errors = []
+        for n in (11, 21):
+            grid = hill_grid(n, order=4)
+            u = Function(name='u', grid=grid, space_order=4)
+            xs, ys, zs = physical(grid)
+            u.data[:] = np.sin(KX*xs)*np.cos(KX*ys)*np.cos(KZ*zs)
+            out = Function(name='out', grid=grid, space_order=4)
+            Operator(Eq(out, u.laplace)).apply()
+            exact = -(2*KX**2 + KZ**2)*np.asarray(u.data)
+            errors.append(np.abs(out.data - exact)[4:-4, 4:-4, 4:-4].max())
+        assert np.log2(errors[0]/errors[1]) > 3.5
+
+        grid = hill_grid(13, order=4)
+        u = random_field('u', grid, 1, space_order=4)
+        w = random_field('w', grid, 2, space_order=4)
+        for forward, back in [(u.dx + u.dz, w.dx.T + w.dz.T),
+                              (u.dx2 + u.dz2, w.dx2.T + w.dz2.T),
+                              (u.dxdz + u.dydz, w.dxdz.T + w.dydz.T)]:
+            assert dot_test(forward, back, w, u) < 1e-12
+
+
 class TestMPI:
 
     @pytest.mark.parallel(mode=[2, 4])
@@ -289,6 +676,19 @@ class TestMPI:
         if gathered is not None:
             assert np.allclose(gathered, reference.data)
         assert np.isclose(grid.min_spacing, serial.min_spacing)
+
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_laplace(self, mode):
+        """The Laplacian under MPI matches the serial one."""
+        results = []
+        for kwargs in ({}, {'comm': MPI.COMM_SELF}):
+            grid = sine_grid(41, **kwargs)
+            u = field('u', grid)
+            out = Function(name='out', grid=grid, space_order=8)
+            Operator(Eq(out, u.laplace)).apply()
+            results.append(out.data_gather())
+        if results[0] is not None:
+            assert np.allclose(results[0], results[1], rtol=0, atol=1e-12)
 
     @pytest.mark.parallel(mode=[2, 4])
     def test_mesh_map(self, mode):
