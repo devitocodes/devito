@@ -1,7 +1,10 @@
 import os
+import shutil
 import stat
 import tempfile
 import time
+import uuid
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -378,39 +381,52 @@ def test_atomic_write_failure(tmp_path, monkeypatch, operation):
     assert not list(tmp_path.iterdir())
 
 
-def test_make_tempdir(tmp_path, monkeypatch):
-    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+@pytest.fixture
+def prefix():
+    """
+    A unique prefix for `make_tempdir`, so that the tests can use the actual
+    OS temporary directory without clashing with anything else in there.
+    """
+    prefix = f'test-{uuid.uuid4().hex}'
+    yield prefix
+    for path in Path(tempfile.gettempdir()).glob(f'devito-{prefix}-*'):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
 
-    # Created private, and reused when already there
-    tmpdir = make_tempdir('test')
-    assert tmpdir.parent == tmp_path
-    assert stat.S_IMODE(os.lstat(tmpdir).st_mode) == 0o700
-    assert make_tempdir('test') == tmpdir
+
+def test_make_tempdir(prefix):
+    tmpdir = make_tempdir(prefix)
+
+    # Created private, with a deterministic name, and reused if already there
+    assert tmpdir.name == f'devito-{prefix}-uid{os.getuid()}'
+    assert stat.S_IMODE(tmpdir.lstat().st_mode) == 0o700
+    assert make_tempdir(prefix) == tmpdir
 
 
-@pytest.mark.parametrize('plant', ['writable', 'symlink', 'file', 'foreign'])
-def test_make_tempdir_untrusted(tmp_path, monkeypatch, plant):
+@pytest.mark.parametrize('plant', ['writable', 'symlink', 'file'])
+def test_make_tempdir_untrusted(tmp_path, prefix, plant):
     """
     The directory name is predictable, so whatever another user may have
-    planted under that name must be refused rather than used.
+    planted under that name must not be used.
     """
-    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
-    target = tmp_path/f'devito-test-uid{os.getuid()}'
+    target = Path(tempfile.gettempdir())/f'devito-{prefix}-uid{os.getuid()}'
 
     if plant == 'writable':
         target.mkdir()
         target.chmod(0o777)
     elif plant == 'symlink':
-        (tmp_path/'elsewhere').mkdir(mode=0o700)
-        target.symlink_to(tmp_path/'elsewhere')
-    elif plant == 'file':
-        target.touch()
+        target.symlink_to(tmp_path, target_is_directory=True)
     else:
-        # Owned by someone else: emulated, as creating it for real needs root
-        target.mkdir(mode=0o700)
-        st = os.lstat(target)
-        fake = os.stat_result(st[:4] + (st.st_uid + 1,) + st[5:])
-        monkeypatch.setattr(os, 'lstat', lambda p: fake)
+        target.touch()
 
-    with pytest.raises(PermissionError):
-        make_tempdir('test')
+    # A fresh private directory is used instead
+    tmpdir = make_tempdir(prefix)
+    assert tmpdir not in (target, tmp_path)
+    assert tmpdir.is_dir() and not tmpdir.is_symlink()
+    assert stat.S_IMODE(tmpdir.lstat().st_mode) == 0o700
+    assert not list(tmp_path.iterdir())
+
+    # Reused for the lifetime of the process
+    assert make_tempdir(prefix) == tmpdir

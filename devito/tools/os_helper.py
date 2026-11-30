@@ -1,8 +1,11 @@
 import os
 import stat
 from contextlib import suppress
+from functools import cache
 from pathlib import Path
-from tempfile import gettempdir, mkstemp
+from tempfile import gettempdir, mkdtemp, mkstemp
+
+from devito.logger import warning
 
 __all__ = ['atomic_write', 'change_directory', 'make_tempdir']
 
@@ -28,28 +31,38 @@ class change_directory:
 
 def make_tempdir(prefix=None):
     """Create a temporary directory having a deterministic name. The directory
-    is created within the default OS temporary directory."""
+    is created within the default OS temporary directory.
+
+    Since anyone can predict the name, the directory is only used if private
+    to the current user. Otherwise, a fresh private directory is returned,
+    which is reused for the lifetime of the process but not across runs."""
     if prefix is None:
         name = f'devito-uid{os.getuid()}'
     else:
         name = f'devito-{str(prefix)}-uid{os.getuid()}'
     tmpdir = Path(gettempdir()).joinpath(name)
-    with suppress(FileExistsError):
-        os.mkdir(tmpdir, 0o700)
+    try:
+        tmpdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = tmpdir.lstat()
+    except FileExistsError:
+        # Not a directory
+        return _make_private_tempdir(name)
 
-    # The name is predictable and the OS temporary directory is typically
-    # world-writable, so another user may have created `tmpdir` (or a symlink
-    # with that name) first. Shared objects are loaded from here, so only
-    # accept a real directory that we own and that nobody else can write to
-    st = os.lstat(tmpdir)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or \
-       st.st_mode & 0o022:
-        raise PermissionError(
-            f"Refusing to use `{tmpdir}`: it must be a directory owned by the "
-            "current user and not writable by group or others. Remove it, or "
-            "set TMPDIR to a private directory"
-        )
+    is_dir = stat.S_ISDIR(st.st_mode)  # `lstat`, so not a symlink to one
+    is_ours = st.st_uid == os.getuid()
+    is_private = not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    if not (is_dir and is_ours and is_private):
+        return _make_private_tempdir(name)
 
+    return tmpdir
+
+
+@cache
+def _make_private_tempdir(name):
+    tmpdir = Path(mkdtemp(prefix=f'{name}-'))
+    warning(f"`{Path(gettempdir()).joinpath(name)}` is not a directory private "
+            f"to the current user; using `{tmpdir}` instead, which will not be "
+            "reused across runs. Remove the former to silence this warning")
     return tmpdir
 
 
