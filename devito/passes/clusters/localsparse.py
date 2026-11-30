@@ -80,7 +80,24 @@ def lower_local_sum(cluster, reduction, sregistry):
 @timed_pass()
 def lower_local_scatters(clusters, sregistry=None, **kwargs):
     """
-    Lower each LocalScatter to an ordinary indexed increment.
+    Lower each LocalScatter to a contribution and an indexed increment.
+
+    For example, injecting along a guarded radius dimension::
+
+        i = CustomDimension('i', 0, 1, 2)
+        ci = ConditionalDimension('i', i, indirect=True,
+            condition=And(pos + i >= x_m, pos + i <= x_M))
+        Inc(u[pos + ci], LocalScatter(w[p, ci]*src[p], dimensions=(p, i)))
+
+    becomes the following computation in the existing loop nest (pseudocode)::
+
+        for p in sparse_points:
+            for i in range(2):
+                if x_m <= pos + i <= x_M:
+                    r0 = w[p, i]*src[p]
+                    u[pos + i] += r0
+
+    Both statements use the original iteration space and tap guard.
     """
     processed = []
     for c in clusters:

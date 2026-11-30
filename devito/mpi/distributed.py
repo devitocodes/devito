@@ -6,7 +6,6 @@ from itertools import groupby, product
 from math import ceil, pow
 
 import numpy as np
-from cgen import Struct, Value
 from sympy import Interval, factorint
 
 from devito.data import CENTER, LEFT, RIGHT, Decomposition
@@ -15,6 +14,7 @@ from devito.tools import (
     EnrichedTuple, as_tuple, ctypes_to_cstr, filter_ordered, frozendict, is_integer,
     memoized_meth
 )
+from devito.tools.cgen import make_struct
 from devito.types import CompositeObject, Constant, Object
 from devito.types.utils import DimensionTuple, GlobalLocal
 
@@ -984,8 +984,8 @@ class MPINeighborhood(CompositeObject):
         # With this override, we generate the one on the right
         groups = [list(g) for k, g in groupby(self.pfields, key=lambda x: x[0][0])]
         groups = [(j[0], i) for i, j in [zip(*g, strict=True) for g in groups]]
-        return Struct(self.pname, [Value(ctypes_to_cstr(i), ', '.join(j))
-                                   for i, j in groups])
+        return make_struct(self.pname, ((ctypes_to_cstr(i), ', '.join(j))
+                                        for i, j in groups))
 
     def _arg_defaults(self):
         values = super()._arg_defaults()

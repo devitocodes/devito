@@ -32,6 +32,9 @@ from devito.types import (
 
 __all__ = ['HaloExchangeBuilder', 'ReductionBuilder', 'mpi_registry']
 
+MPI_COMM_NULL = Macro('MPI_COMM_NULL')
+MPI_PROC_NULL = Macro('MPI_PROC_NULL')
+
 
 class HaloExchangeBuilder:
 
@@ -435,10 +438,10 @@ class BasicHaloExchangeBuilder(HaloExchangeBuilder):
         scatter = Scatter(f'scatter{key}', arguments)
 
         # The `gather` is unnecessary if sending to MPI.PROC_NULL
-        gather = Conditional(CondNe(torank, Macro('MPI_PROC_NULL')), gather)
+        gather = Conditional(CondNe(torank, MPI_PROC_NULL), gather)
         # The `scatter` must be guarded as we must not alter the halo values along
         # the domain boundary, where the sender is actually MPI.PROC_NULL
-        scatter = Conditional(CondNe(fromrank, Macro('MPI_PROC_NULL')), scatter)
+        scatter = Conditional(CondNe(fromrank, MPI_PROC_NULL), scatter)
 
         count = reduce(mul, bufs.shape, 1)
         rrecv = MPIRequestObject(name='rrecv', liveness='eager')
@@ -672,7 +675,7 @@ class OverlapHaloExchangeBuilder(DiagHaloExchangeBuilder):
         arguments = [fcast(bufg)] + sizes + list(f.handles) + ofsg
         gather = Gather(f'gather{key}', arguments)
         # The `gather` is unnecessary if sending to MPI.PROC_NULL
-        gather = Conditional(CondNe(torank, Macro('MPI_PROC_NULL')), gather)
+        gather = Conditional(CondNe(torank, MPI_PROC_NULL), gather)
 
         count = reduce(mul, sizes, 1)*dtype_len(f.dtype)
         rrecv = Byref(FieldFromPointer(msg._C_field_rrecv, msg))
@@ -740,7 +743,7 @@ class OverlapHaloExchangeBuilder(DiagHaloExchangeBuilder):
 
         # The `scatter` must be guarded as we must not alter the halo values along
         # the domain boundary, where the sender is actually MPI.PROC_NULL
-        scatter = Conditional(CondNe(fromrank, Macro('MPI_PROC_NULL')), scatter)
+        scatter = Conditional(CondNe(fromrank, MPI_PROC_NULL), scatter)
 
         rrecv = Byref(FieldFromPointer(msg._C_field_rrecv, msg))
         waitrecv = Call('MPI_Wait', [rrecv, Macro('MPI_STATUS_IGNORE')])
@@ -857,7 +860,7 @@ class Overlap2HaloExchangeBuilder(OverlapHaloExchangeBuilder):
         # The `gather` is unnecessary if sending to MPI.PROC_NULL
         arguments = [fcast(bufg)] + sizes + list(f.handles) + ofsg
         gather = Gather(f'gather{key}', arguments)
-        gather = Conditional(CondNe(torank, Macro('MPI_PROC_NULL')), gather)
+        gather = Conditional(CondNe(torank, MPI_PROC_NULL), gather)
 
         # Make Irecv/Isend
         count = reduce(mul, sizes, 1)*dtype_len(f.dtype)
@@ -906,7 +909,7 @@ class Overlap2HaloExchangeBuilder(OverlapHaloExchangeBuilder):
         # the domain boundary, where the sender is actually MPI.PROC_NULL
         arguments = [fcast(bufs)] + sizes + list(f.handles) + ofss
         scatter = Scatter(f'scatter{key}', arguments)
-        scatter = Conditional(CondNe(fromrank, Macro('MPI_PROC_NULL')), scatter)
+        scatter = Conditional(CondNe(fromrank, MPI_PROC_NULL), scatter)
 
         rrecv = Byref(FieldFromComposite(msg._C_field_rrecv, msgi))
         waitrecv = Call('MPI_Wait', [rrecv, Macro('MPI_STATUS_IGNORE')])
