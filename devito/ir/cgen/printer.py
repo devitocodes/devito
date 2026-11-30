@@ -287,12 +287,9 @@ class BasePrinter(CodePrinter):
         return '%'.join(args)
 
     def _print_Mul(self, expr):
+        """Print reciprocal factors in one denominator, e.g. `a/((b*c)*d)`."""
         args, neg = [], False
-        # SymPy's CodePrinter extracts negative coefficients with the standalone
-        # _keep_coeff helper, which can rebuild a plain SymPy Mul. Since this
-        # is not a method, UnevalMul cannot override it. Extract signs before
-        # delegating to preserve the product's class without patching SymPy or
-        # copying its multiplication printer.
+        # Extract signs without letting SymPy's `_keep_coeff` evaluate the product
         for a in expr.args:
             if a.is_Number and a.is_negative:
                 a = -a
@@ -302,15 +299,40 @@ class BasePrinter(CodePrinter):
             args.append(a)
         args = args or [S.One]
 
-        if len(args) > 1:
-            term = super()._print_Mul(expr.func(*args, evaluate=False))
-        else:
+        product = expr.func(*args, evaluate=False) if len(args) > 1 else None
+        if product is None:
             term = self.parenthesize(args[0], precedence(expr))
+        elif product in getattr(self, 'math_macros', ()):
+            # Let SymPy print named constants such as `M_PI_2`
+            term = super()._print_Mul(product)
+        else:
+            prec = precedence(product)
+            if self.order in ('old', 'none'):
+                args = sympy.Mul.make_args(product)
+            else:
+                args = product.as_ordered_factors()
+
+            numerator, denominator = [], []
+            for a in args:
+                if a.is_Pow and a.is_commutative and \
+                   a.exp.is_Rational and a.exp.is_negative:
+                    base, exp = a.args
+                    if exp != -1:
+                        base = sympy.Pow(base, -exp, evaluate=False)
+                    denominator.append(self.parenthesize(base, prec))
+                else:
+                    numerator.append(self.parenthesize(a, prec))
+
+            term = '*'.join(numerator) or self._print(S.One)
+            if len(denominator) == 1:
+                term += f'/{denominator[0]}'
+            elif denominator:
+                term += f"/({'*'.join(denominator)})"
 
         if neg:
             return term[1:] if term.startswith('-') else f'-{term}'
-        else:
-            return term
+
+        return term
 
     def _print_fmath_func(self, name, expr):
         args = ",".join([self._print(i) for i in expr.args])

@@ -470,6 +470,17 @@ def test_lowered_sign_identity():
     assert ccode(UnevalMul(-1, -1)) == '1'
 
 
+def test_lowered_reciprocal_product():
+    h, k = [dSymbol(i, dtype=np.float32) for i in ('h', 'k')]
+
+    assert ccode(unevaluate(pow_to_mul(-2.0/h**2))) == '-2.0F/(h*h)'
+    assert ccode(unevaluate(pow_to_mul(-2.0/(h**2*k**2)))) == '-2.0F/((h*h)*(k*k))'
+
+
+def test_product_math_macro():
+    assert ccode(-sympy.pi/2) == '-M_PI_2'
+
+
 @pytest.mark.parametrize('cls, lowered', [
     (sympy.Add, UnevalAdd),
     (sympy.Mul, UnevalMul)
