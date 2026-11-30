@@ -1439,7 +1439,15 @@ class AbstractFunction(sympy.Function, Basic, Pickable, Evaluable):
 
         # Substitution for each index (spacing only used in own dimension)
         subs = subs or {}
-        subs = [{**{d.spacing: 1, -d.spacing: -1}, **subs} for d in self.dimensions]
+        mappers = []
+        for d in self.dimensions:
+            mapper = {d.spacing: 1, -d.spacing: -1}
+            # A subsampled Dimension's spacing is a multiple of its root's, e.g.
+            # `2*h_x`, so rescale the root's instead to also map `4*h_x` to `2`
+            if d.spacing != d.root.spacing and d.root.spacing.is_Symbol:
+                mapper[d.root.spacing] = d.root.spacing/d.spacing
+            mappers.append({**mapper, **subs})
+        subs = mappers
 
         # Indices after substitutions
         indices = []

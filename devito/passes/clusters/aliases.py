@@ -754,7 +754,8 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps):
                 intervals[d] = i
                 continue
 
-            assert not d.is_NonlinearDerived
+            # Only a subsampled Dimension may be iterated over, e.g. a SubGrid's
+            assert not d.is_NonlinearDerived or d.is_Conditional
 
             # `d` is necessarily part of the write-to region, so we have to
             # adjust the Interval's stamp. For example, consider `i=x[0,0]<1>`
@@ -772,12 +773,12 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps):
                     intervals[d] = interval
                 else:
                     pd = d.parent
-                    writeto.append(interval.relaxed)
+                    writeto.append(_relaxed(interval))
                     # The lower/upper bounds belong to the parent BlockDimension
                     intervals[d] = interval.zero()
                     intervals[pd] = interval.switch(pd)
             else:
-                writeto.append(interval.relaxed)
+                writeto.append(_relaxed(interval))
                 intervals[d] = interval
 
             di = sub_iterators.get(d, d)
@@ -819,6 +820,20 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps):
     processed = sorted(processed, key=lambda i: cit(meta.ispace, i.ispace))
 
     return Schedule(*processed, dmapper=dict(dmapper), is_frame=aliases.is_frame)
+
+
+def _relaxed(interval):
+    """
+    Relax `interval` to its root Dimension or, if iterating over a subsampled
+    Dimension (e.g., a SubGrid's after `subsampling`), to that Dimension, which
+    spans its own index space.
+    """
+    d = interval.dim
+    while d.is_Derived and not d.is_Conditional:
+        d = d.parent
+    if d.is_Conditional:
+        return interval.switch(d)
+    return interval.relaxed
 
 
 def make_variant(schedule, exprs, mapper):
