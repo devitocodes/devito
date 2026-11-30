@@ -1,9 +1,11 @@
 from devito.ir import ClusterizedEq, Interval, IterationSpace
 from devito.symbolics import uxreplace
-from devito.tools import timed_pass
-from devito.types import Eq, Inc, Temp
+from devito.tools import flatten, timed_pass
+from devito.types import Eq, Inc, Symbol, Temp
 
-__all__ = ['lower_local_sum', 'lower_local_sums']
+__all__ = [
+    'lower_local_scatter', 'lower_local_scatters', 'lower_local_sum', 'lower_local_sums'
+]
 
 
 @timed_pass()
@@ -73,3 +75,47 @@ def lower_local_sum(cluster, reduction, sregistry):
     update = cluster.rebuild(exprs=expr, ispace=ispace, properties=properties)
 
     return init, update, value
+
+
+@timed_pass()
+def lower_local_scatters(clusters, sregistry=None, **kwargs):
+    """
+    Lower each LocalScatter to a contribution and an indexed increment.
+
+    For example, injecting along a guarded radius dimension::
+
+        i = CustomDimension('i', 0, 1, 2)
+        ci = ConditionalDimension('i', i, indirect=True,
+            condition=And(pos + i >= x_m, pos + i <= x_M))
+        Inc(u[pos + ci], LocalScatter(w[p, ci]*src[p], dimensions=(p, i)))
+
+    becomes the following computation in the existing loop nest (pseudocode)::
+
+        for p in sparse_points:
+            for i in range(2):
+                if x_m <= pos + i <= x_M:
+                    r0 = w[p, i]*src[p]
+                    u[pos + i] += r0
+
+    Both statements use the original iteration space and tap guard.
+    """
+    processed = []
+    for c in clusters:
+        if c.local_scatters:
+            exprs = flatten(lower_local_scatter(e, sregistry) for e in c.exprs)
+            c = c.rebuild(exprs=exprs)
+        processed.append(c)
+
+    return processed
+
+
+def lower_local_scatter(eq, sregistry):
+    """
+    Materialize a scatter's contribution and indexed increment.
+    """
+    if not eq.local_scatters:
+        return (eq,)
+
+    scatter, = eq.local_scatters
+    value = Symbol(name=sregistry.make_name(), dtype=eq.dtype)
+    return eq.func(value, scatter.expr, operation=None), eq.func(rhs=value)

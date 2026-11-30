@@ -31,6 +31,7 @@ from devito.tools import (
     GenericVisitor, as_tuple, c_restrict_void_p, filter_ordered, filter_sorted, flatten,
     is_external_ctype, natural_sort_key
 )
+from devito.tools.cgen import make_struct
 from devito.types import (
     ArrayObject, CompositeObject, DeviceMap, Dimension, IndexedData, Pointer
 )
@@ -274,9 +275,7 @@ class CGen(Visitor):
         return self.printer._restrict_keyword
 
     def _gen_struct_decl(self, obj, masked=()):
-        """
-        Convert ctypes.Struct -> cgen.Structure.
-        """
+        """Build the C declaration for an object's ctypes structure."""
         ctype = obj._C_ctype
         try:
             while issubclass(ctype, ctypes._Pointer):
@@ -286,16 +285,15 @@ class CGen(Visitor):
                issubclass(ctype, NoDeclStruct):
                 return None
         except TypeError:
-            # E.g., `ctype` is of type `dtypes_lowering.CustomDtype`
-            return None
+            # A backend-defined aggregate may provide its own declaration.
+            return getattr(obj, '_C_typedecl', None)
 
         try:
             return obj._C_typedecl
         except AttributeError:
             pass
 
-        # Most of the times we end up here -- a generic procedure to
-        # automatically derive a cgen.Structure from the object _C_ctype
+        # Derive the declaration from the object's ctypes fields.
 
         try:
             fields = obj.fields
@@ -310,9 +308,9 @@ class CGen(Visitor):
                 cstr = self.ccode(ct)
                 if ct is c_restrict_void_p:
                     cstr = f'{cstr}{self._restrict_keyword}'
-                entries.append(c.Value(cstr, n))
+                entries.append((cstr, n))
 
-        return c.Struct(ctype.__name__, entries)
+        return make_struct(ctype.__name__, entries)
 
     def _gen_value(self, obj, mode=1, masked=()):
         """
