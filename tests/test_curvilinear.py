@@ -1,5 +1,6 @@
 """
-Tests of the CurvilinearGrid: its maps, derivatives and transposes.
+Tests of the CurvilinearGrid: its maps, derivatives, transposes and
+resampling.
 """
 
 import pickle
@@ -9,9 +10,10 @@ import pytest
 
 from devito import (
     CurvilinearGrid, CurvilinearMap, Derivative, Eq, Function, Grid, Inc, MeshMap,
-    Operator, SubDomain, TerrainFollowing
+    Operator, SubDomain, TerrainFollowing, resample
 )
 from devito.mpi import MPI
+from devito.types.grid import MappedGrid
 
 EXTENT = (1000., 800.)
 
@@ -662,6 +664,71 @@ class TestDerivatives:
             assert dot_test(forward, back, w, u) < 1e-12
 
 
+def cartesian_linear(grid, staggered=False, comm=None):
+    """A Cartesian Function over `grid`, linear in the physical coordinates."""
+    cartesian = Grid(shape=(41, 61), extent=(1000., 1200.), origin=(0., -200.),
+                     dtype=np.float64, comm=comm or grid.comm)
+    x, _ = cartesian.dimensions
+    c = Function(name='c', grid=cartesian, space_order=0,
+                 staggered=x if staggered else None)
+    xc, zc = np.meshgrid(*[np.linspace(o, o + e, n) for o, e, n in
+                           zip(cartesian.origin, cartesian.extent, cartesian.shape,
+                               strict=True)], indexing='ij')
+    c.data[:] = 2*(xc + .5*cartesian.spacing[0]*staggered) - zc
+    return c
+
+
+class TestResample:
+
+    @pytest.mark.parametrize('staggered', [False, True])
+    def test_linear(self, staggered):
+        """`resample` is exact for a field linear in the physical coordinates."""
+        grid = sine_grid(21)
+        f = Function(name='f', grid=grid, space_order=0)
+        c = cartesian_linear(grid, staggered)
+        resample(f, c)
+        xs, zs = physical(grid)
+        covered = xs >= .5*c.grid.spacing[0]*staggered
+        assert np.allclose(f.data[covered], (2*xs - zs)[covered], rtol=0, atol=1e-10)
+
+    def test_staggered(self):
+        """A staggered Function is resampled at its own points."""
+        grid = sine_grid(21)
+        x = grid.dimensions[0]
+        f = Function(name='f', grid=grid, space_order=0, staggered=x)
+        resample(f, cartesian_linear(grid))
+        xs, zs = physical(grid, (x,))
+        assert np.allclose(f.data[:-1], (2*xs - zs)[:-1], rtol=0, atol=1e-10)
+        assert np.allclose(f.data[-1], 2*1000. - zs[-1], rtol=0, atol=1e-10)
+
+    def test_mapped_grid(self):
+        """A MappedGrid steps in time with its parent."""
+        grid = sine_grid(11)
+        mapped = MappedGrid(grid, Grid(shape=(5, 7), extent=(100., 100.)))
+        assert mapped.parent is grid
+        assert mapped.time_dim is grid.time_dim
+        assert mapped.stepping_dim is grid.stepping_dim
+
+    def test_subdomain(self):
+        """A Function on a SubDomain is refused."""
+        grid = sine_grid(41)
+        f = Function(name='f', grid=Middle(grid=grid), space_order=0)
+        with pytest.raises(ValueError, match='SubDomain'):
+            resample(f, cartesian_linear(grid))
+
+    def test_bounds(self):
+        """Resampling a sharp interface stays within the values of the field."""
+        grid = sine_grid(21)
+        c = cartesian_linear(grid)
+        zc = np.meshgrid(*[np.linspace(o, o + e, n) for o, e, n in
+                           zip(c.grid.origin, c.grid.extent, c.grid.shape, strict=True)],
+                         indexing='ij')[1]
+        c.data[:] = np.where(zc > 300., 3., 1.5)
+        f = Function(name='f', grid=grid, space_order=0)
+        resample(f, c)
+        assert f.data.min() == 1.5 and f.data.max() == 3.
+
+
 class TestMPI:
 
     @pytest.mark.parallel(mode=[2, 4])
@@ -689,6 +756,30 @@ class TestMPI:
             results.append(out.data_gather())
         if results[0] is not None:
             assert np.allclose(results[0], results[1], rtol=0, atol=1e-12)
+
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_resample(self, mode):
+        """Under MPI, `resample` gives the serial result."""
+        serial = sine_grid(21, comm=MPI.COMM_SELF)
+        reference = Function(name='f', grid=serial, space_order=0)
+        resample(reference, cartesian_linear(serial))
+
+        grid = sine_grid(21)
+        for comm in (grid.comm, MPI.COMM_SELF):
+            f = Function(name='f', grid=grid, space_order=0)
+            resample(f, cartesian_linear(grid, comm=comm))
+            gathered = f.data_gather()
+            if gathered is not None:
+                assert np.allclose(gathered, reference.data, rtol=0, atol=1e-12)
+
+    @pytest.mark.parallel(mode=4)
+    def test_resample_other_ranks(self, mode):
+        """`resample` refuses a Cartesian field distributed over other ranks."""
+        grid = sine_grid(21)
+        half = MPI.COMM_WORLD.Split(MPI.COMM_WORLD.rank // 2)
+        f = Function(name='f', grid=grid, space_order=0)
+        with pytest.raises(ValueError, match='other ranks'):
+            resample(f, cartesian_linear(grid, comm=half))
 
     @pytest.mark.parallel(mode=[2, 4])
     def test_mesh_map(self, mode):
