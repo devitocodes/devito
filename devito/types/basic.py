@@ -16,8 +16,8 @@ from sympy.utilities.exceptions import SymPyDeprecationWarning
 from devito.data import default_allocator
 from devito.parameters import configuration
 from devito.tools import (
-    CustomDtype, Pickable, as_tuple, dtype_to_ctype, flatten, frozendict, memoized_meth,
-    sympy_mutex
+    CustomDtype, Pickable, as_tuple, dtype_to_ctype, filter_ordered, flatten, frozendict,
+    memoized_meth, sympy_mutex
 )
 from devito.types.args import ArgProvider
 from devito.types.caching import Cached, Uncached
@@ -1111,9 +1111,17 @@ class AbstractFunction(sympy.Function, Basic, Pickable, Evaluable):
         retval = retval._evaluate(**kwargs)
         retval = retval.subs(subs)
 
-        # If harmonic averaging, invert at the end
-        if self.is_harmonic:
-            retval = retval._inv(self.function.subs(subs), safe=self.is_harmonic_safe)
+        # If harmonic averaging, invert at the end. The safe mean drops a zero
+        # point instead of dividing by it, so it is zero only where the guard of
+        # this inversion is: the smallest point it reads, so that it is zero
+        # next to any zero, as the harmonic mean is
+        if self.is_harmonic_safe:
+            from devito.finite_differences.elementary import Min  # noqa
+            from devito.symbolics import retrieve_functions  # noqa
+            points = filter_ordered(retrieve_functions(retval))
+            retval = retval._inv(Min(*points, evaluate=False), safe=True)
+        elif self.is_harmonic:
+            retval = retval._inv(self.function.subs(subs))
 
         return retval
 
