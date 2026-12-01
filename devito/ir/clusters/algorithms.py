@@ -237,6 +237,14 @@ class Schedule(Queue):
                 if d.root in scope.d_anti_logical.cause}
         if maybe_break:
             idir.update({d: Forward for d in candidates if d.root in scope.d_flow.cause})
+            if is_sub:
+                # The Clusters cannot be scheduled over different IterationSpaces
+                # (see above). The dependences above are computed as if `dim` ran
+                # Forward, so they do not settle the direction; the Clusters'
+                # dependences on themselves do
+                direction = self._recurrence_direction(clusters, dim)
+                if direction is not None:
+                    idir.update({d: direction for d in candidates})
         # Default to forward for remaining dimensions
         idir.update({d: Forward for d in candidates if d not in idir})
 
@@ -261,6 +269,50 @@ class Schedule(Queue):
             backlog[i] = c.rebuild(ispace=ispace)
 
         return processed + self.callback(backlog, prefix)
+
+    @staticmethod
+    def _recurrence_direction(clusters, dim):
+        """
+        Infer the iteration direction along `dim` from the dependences of each
+        Cluster on itself.
+
+        The dependences are computed as if `dim` ran Forward. A Cluster whose
+        carried self-dependences are all flow dependences, e.g. `u[t+1] = f(u[t])`,
+        requires Forward. A Cluster whose carried self-dependences are all anti
+        dependences, e.g. `u[t-1] = f(u[t])`, requires Backward. Reductions, and
+        Clusters without carried self-dependences, impose no direction.
+
+        Parameters
+        ----------
+        clusters : list of Cluster
+            The Clusters sharing the iteration Dimension `dim`.
+        dim : Dimension
+            The iteration Dimension.
+
+        Returns
+        -------
+        IterationDirection or None
+            The direction required by all Clusters that require one, or None if
+            no Cluster requires one, if they require different ones, or if a
+            Cluster has both carried flow and carried anti self-dependences.
+        """
+        def is_carried(dependences):
+            return any(d.is_carried(dim) and not d.is_reduce(dim) for d in dependences)
+
+        required = set()
+        for c in clusters:
+            scope = Scope(c.exprs)
+            flow = is_carried(scope.d_flow)
+            anti = is_carried(scope.d_anti_logical)
+
+            if flow and anti:
+                return None
+            elif flow:
+                required.add(Forward)
+            elif anti:
+                required.add(Backward)
+
+        return required.pop() if len(required) == 1 else None
 
     def _break_for_parallelism(self, scope, dim, timestamp):
         candidates = dim._defines
