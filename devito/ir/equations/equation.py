@@ -58,8 +58,8 @@ class IREq(sympy.Eq, Pickable):
 
     @cached_property
     def local_scatters(self):
-        """The local scatter carried by this indexed update, if any."""
-        return (self.rhs,) if isinstance(self.rhs, LocalScatter) else ()
+        """The local scatters in the RHS, with nested scatters first."""
+        return tuple(filter_ordered(search(self.rhs, LocalScatter, mode='all')))
 
     @property
     def implicit_dims(self):
