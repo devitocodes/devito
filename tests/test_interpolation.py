@@ -49,7 +49,12 @@ def test_local_scatter_axes():
     assert lowered.ispace.itdims == dimensions
 
 
-def test_scaled_local_scatter():
+@pytest.mark.parametrize('wrap, contribution', [
+    pytest.param(lambda rhs: -2*rhs, -1., id='scaled'),
+    pytest.param(lambda rhs: (rhs + 1)**2 - 2*rhs, 1.25, id='nonlinear'),
+    pytest.param(lambda rhs: rhs.func(rhs + 1) - rhs, 1., id='nested'),
+])
+def test_local_scatter_rhs(wrap, contribution):
     grid = Grid(shape=(17, 19), extent=(16., 18.))
     f = Function(name='f', grid=grid)
     src = SparseFunction(name='src', grid=grid, npoint=1)
@@ -57,10 +62,10 @@ def test_scaled_local_scatter():
     src.data[:] = 2.
 
     *setup, update = src.inject(f, expr=src).evaluate
-    scaled = update.func(update.lhs, -2 * update.rhs)
-    Operator([*setup, scaled]).apply()
+    update = update._rebuild(rhs=wrap(update.rhs))
+    Operator([*setup, update]).apply()
     expected = np.zeros(grid.shape, dtype=np.float32)
-    expected[8:10, 9:11] = -1.
+    expected[8:10, 9:11] = contribution
     np.testing.assert_allclose(f.data, expected)
 
 

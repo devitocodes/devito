@@ -9,7 +9,7 @@ from devito.ir.equations.algorithms import dimension_sort, generate_conditionals
 from devito.ir.support import (
     Interval, IntervalGroup, IterationSpace, Stencil, bounded, detect_accesses
 )
-from devito.symbolics import limits_mapper, retrieve_accesses, search, uxreplace
+from devito.symbolics import limits_mapper, retrieve_accesses, search
 from devito.tools import (
     Pickable, Tag, as_hashable, filter_ordered, filter_sorted, frozendict,
     reuse_if_unchanged
@@ -58,8 +58,8 @@ class IREq(sympy.Eq, Pickable):
 
     @cached_property
     def local_scatters(self):
-        """The local scatter carried by this indexed update, if any."""
-        return (self.rhs,) if isinstance(self.rhs, LocalScatter) else ()
+        """The local scatters in the RHS, with nested scatters first."""
+        return tuple(filter_ordered(search(self.rhs, LocalScatter, mode='all')))
 
     @property
     def implicit_dims(self):
@@ -310,15 +310,6 @@ class LoweredEq(IREq):
         expr, conditionals = generate_conditionals(expr, input_expr, ordering)
         # Lower all Differentiable operations into SymPy operations
         rhs = diff2sympy(expr.rhs)
-
-        # An application can weight an evaluated sparse update, for example
-        # by a free-surface reflection coefficient. Keep its scatter marker
-        # on the whole contribution so sparse passes can still lower it.
-        if isinstance(input_expr, Inc) and expr.lhs.is_Indexed and rhs.is_Mul:
-            scatters = [term for term in rhs.args if isinstance(term, LocalScatter)]
-            if len(scatters) == 1:
-                scatter, = scatters
-                rhs = scatter.func(uxreplace(rhs, {scatter: scatter.expr}))
 
         # Finally create the LoweredEq with all metadata attached
         expr = super().__new__(cls, expr.lhs, rhs, evaluate=False)
