@@ -46,7 +46,7 @@ jobs:
 
     - name: Test with pytest
       run: |
-        python3 scripts/clear_devito_cache.py
+        python3 -m devito.clear_cache
         python3 -m pytest \
           -v \
           --cov \
@@ -57,7 +57,7 @@ jobs:
 
     - name: Test examples with MPI
       run: |
-        python3 scripts/clear_devito_cache.py
+        python3 -m devito.clear_cache
         DEVITO_MPI=1 mpirun -n 2 \
           python3 -m pytest \
             -v \
