@@ -49,6 +49,21 @@ def test_local_scatter_axes():
     assert lowered.ispace.itdims == dimensions
 
 
+def test_scaled_local_scatter():
+    grid = Grid(shape=(17, 19), extent=(16., 18.))
+    f = Function(name='f', grid=grid)
+    src = SparseFunction(name='src', grid=grid, npoint=1)
+    src.coordinates.data[0, :] = [8.5, 9.5]
+    src.data[:] = 2.
+
+    *setup, update = src.inject(f, expr=src).evaluate
+    scaled = update.func(update.lhs, -2 * update.rhs)
+    Operator([*setup, scaled]).apply()
+    expected = np.zeros(grid.shape, dtype=np.float32)
+    expected[8:10, 9:11] = -1.
+    np.testing.assert_allclose(f.data, expected)
+
+
 class TestLocalSum:
 
     @pytest.mark.parametrize('interpolation,r', [('linear', 1), ('sinc', 4)])
