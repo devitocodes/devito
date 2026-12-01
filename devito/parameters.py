@@ -6,7 +6,8 @@ from collections import OrderedDict
 from functools import wraps
 
 from devito.logger import info, warning
-from devito.tools import Signer, filter_ordered
+from devito.tools.abc import Signer
+from devito.tools.utils import filter_ordered
 
 __all__ = ['configuration', 'init_configuration', 'print_defaults', 'print_state',
            'switchconfig', 'switchenv']
@@ -144,6 +145,7 @@ env_vars_mapper = {
     'DEVITO_ARCH': 'compiler',
     'DEVITO_AUTOPADDING_MODE': 'autopadding-mode',
     'DEVITO_AUTOTUNING': 'autotuning',
+    'DEVITO_CACHE_DIR': 'cache-dir',
     'DEVITO_DEVELOP': 'develop-mode',
     'DEVITO_DEVICEID': 'deviceid',
     'DEVITO_FIRST_TOUCH': 'first-touch',
