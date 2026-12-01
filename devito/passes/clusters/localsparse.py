@@ -118,6 +118,7 @@ def lower_local_scatter(eq, sregistry):
     if not eq.local_scatters:
         return (eq,)
 
+    # Resolve inner scatters first so each replacement is scatter-free.
     subs = {}
     for scatter in eq.local_scatters:
         subs[scatter] = uxreplace(scatter.expr, subs)
