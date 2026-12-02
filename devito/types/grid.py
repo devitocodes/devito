@@ -586,6 +586,12 @@ class SubGrid(Grid):
             if f < 1:
                 raise ValueError(f"Subsampling factor must be >= 1, got `{f}`")
 
+        for d, n, f in zip(parent.dimensions, parent.shape, factors, strict=True):
+            if f > 1 and f >= n:
+                raise ValueError(f"Subsampling factor `{f}` leaves a single point "
+                                 f"along `{d}`, so it must be smaller than its "
+                                 f"size `{n}`")
+
         return tuple(int(f) for f in factors)
 
     @classmethod
