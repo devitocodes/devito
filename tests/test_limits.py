@@ -34,8 +34,9 @@ def write_memory(group, limit, usage, *, v1=False):
 def test_cgroup2_parent_headroom(proc_self, tmp_path):
     mount = tmp_path / 'memory with spaces'
     escaped_mount = str(mount).replace(' ', r'\040')
-    (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {escaped_mount} rw - '
-                                      'cgroup2 cgroup rw\n')
+    (proc_self / 'mountinfo').write_text(
+        f'1 2 0:44 / {escaped_mount} rw - cgroup2 cgroup rw\n'
+    )
     (proc_self / 'cgroup').write_text('0::/slurm/job_42/step\n')
     job = mount / 'slurm' / 'job_42'
     write_memory(job / 'step', 800, 500)
@@ -49,9 +50,10 @@ def test_cgroup2_parent_headroom(proc_self, tmp_path):
 
 def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
     v1, v2 = tmp_path / 'memory', tmp_path / 'unified'
-    (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {v2} rw - cgroup2 cgroup rw\n'
-                                      f'3 2 0:45 /slurm {v1} rw - cgroup cgroup '
-                                      'rw,memory\n')
+    (proc_self / 'mountinfo').write_text(
+        f'1 2 0:44 / {v2} rw - cgroup2 cgroup rw\n'
+        f'3 2 0:45 /slurm {v1} rw - cgroup cgroup rw,memory\n'
+    )
     (proc_self / 'cgroup').write_text('7:memory:/slurm/job_42/task\n0::/job_42\n')
     write_memory(v2 / 'job_42', 60, 10)
     write_memory(v1 / 'job_42' / 'task', 2**63 - PAGESIZE, 300, v1=True)
@@ -66,8 +68,9 @@ def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
 
 def test_cgroup2_private_namespace(proc_self, tmp_path):
     mount = tmp_path / 'memory'
-    (proc_self / 'mountinfo').write_text(f'1 2 0:44 /containers/123 {mount} rw - '
-                                      'cgroup2 cgroup rw\n')
+    (proc_self / 'mountinfo').write_text(
+        f'1 2 0:44 /containers/123 {mount} rw - cgroup2 cgroup rw\n'
+    )
     (proc_self / 'cgroup').write_text('0::/\n')
     write_memory(mount, 400, 168)
     (mount / 'cgroup.procs').write_text(f'{os.getpid()}\n')
