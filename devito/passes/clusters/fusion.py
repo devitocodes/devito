@@ -17,8 +17,11 @@ __all__ = ['fuse']
 
 # No hazard: fusion may proceed.
 NO_HAZARD = None
-# Ordering hazard: preserve program order and forbid fusion.
+# Ordering hazard: preserve program order.
 EDGE = 'edge'
+# Output dependence not carried by the prefix: preserve program order, while
+# fission along the prefix remains legal.
+OUTPUT = 'output'
 # Prefix anti-dependence: break the execution flow across the pair.
 BREAK = 'break'
 
@@ -45,8 +48,12 @@ def _fusion_hazards(scope0, scope1, prefix):
         if not (i.cause & prefix):
             return EDGE
 
-    for _ in scope.d_output_gen():
+    # A carried output dependence takes precedence over any non-carried one
+    causes = [i.cause for i in scope.d_output_gen()]
+    if any(c & prefix for c in causes):
         return EDGE
+    elif causes:
+        return OUTPUT
 
     return NO_HAZARD
 
@@ -138,6 +145,14 @@ class Keys(CacheInstances):
     def full(self):
         return self.strict + self.weak
 
+    @cached_property
+    def type(self):
+        # `full` is necessary, not sufficient, for fusion (see `Cluster.from_clusters`),
+        # e.g. the SubDimensions of different SubDomains compare equal there
+        clusters = flatten([self.c])
+        return (self.full, self.c.dtype, clusters[0].ispace.itdims,
+                clusters[-1].ispace.itdims)
+
 
 class Fusion(Queue):
 
@@ -172,7 +187,7 @@ class Fusion(Queue):
             clusters = ClusterGroup(cgroups)
 
         # Fusion
-        key = lambda c: self._key(c).full
+        key = lambda c: self._key(c).type
         processed = []
         for _, group in groupby(clusters, key=key):
             g = list(group)
@@ -187,9 +202,10 @@ class Fusion(Queue):
                     processed.extend(maybe_fusible)
 
         # Maximize effectiveness of topo-sorting at next stage by only
-        # grouping together Clusters characterized by data dependencies
+        # grouping together Clusters characterized by data dependencies, output
+        # dependences aside, which only impose an order, enforced at the next stage
         if self.toposort and prefix:
-            dag = self._build_dag(processed, prefix)
+            dag = self._build_dag(processed, prefix, outputs=False)
             mapper = dag.connected_components(enumerated=True)
             groups = groupby(processed, key=mapper.get)
             return [ClusterGroup(tuple(g), prefix) for _, g in groups]
@@ -248,55 +264,104 @@ class Fusion(Queue):
 
         # Are there any ClusterGroups that could potentially be topologically
         # reordered? If not, do not waste time
-        counter = Counter(self._key(cg).strict for cg in cgroups)
+        counter = Counter(self._key(cg).type for cg in cgroups)
         if len(counter.most_common()) == 1 or \
            not any(v > 1 for it, v in counter.most_common()):
             return ClusterGroup(cgroups, prefix)
 
         dag = self._build_dag(cgroups, prefix)
 
+        return ClusterGroup(self._typed_fusion(cgroups, dag, prefix), prefix)
+
+    def _typed_fusion(self, cgroups, dag, prefix):
+        """
+        Order `cgroups` via ordered typed fusion [Kennedy & McKinley, 1993]. One type
+        (see `Keys.type`) at a time, in order of first appearance, each ClusterGroup
+        joins the first group of its type that it may fuse with, i.e. no fence or
+        anti-dependence along `prefix` lies between them, and the contracted DAG stays
+        acyclic. Groups are then emitted contiguously, in topological order.
+
+        Examples
+        --------
+        With `u0, v0` and `u1, v1` over a left and a right SubDomain, conservative
+        WAWs `u0 -> u1`, `v0 -> v1`, and HaloTouches `h0, h1` for `v`:
+
+            u0 u1 h0 v0 h1 v1    --->    h0 u0 v0 h1 u1 v1
+
+        That is two loop nests, while the greedy choice of `u1` after `u0` gives four.
+        """
+        prefix = frozenset(i.dim for i in as_tuple(prefix))
+        pos = {cg: n for n, cg in enumerate(cgroups)}
+
+        # A group is identified by its head, i.e. its first member, as within a type
+        # ClusterGroups are visited in order
+        head = {cg: cg for cg in cgroups}
+        members = {cg: [cg] for cg in cgroups}
+
+        def successors(g):
+            return {head[i] for cg in members[g] for i in dag.downstream(cg)} - {g}
+
+        # ponytail: DFS per candidate, incremental reachability if `cgroups` grows
+        def indirect(src, dst):
+            # Is there a path `src -> ... -> dst` through some other group?
+            stack = list(successors(src) - {dst})
+            seen = set(stack)
+            while stack:
+                g = stack.pop()
+                if g is dst:
+                    return True
+                stack.extend(successors(g) - seen)
+                seen.update(stack)
+            return False
+
+        def fusible(g, cg):
+            # The IterationSpaces may have been constrained to prevent fusion (e.g.,
+            # of non-adjacent stencil Clusters)
+            if not all(g[0].ispace.is_compatible(c.ispace) for c in cg):
+                return False
+
+            # No fence or anti-dependence along `prefix` in between
+            if any(i.scope.has_barrier for i in cgroups[pos[g]:pos[cg]+1]) or \
+               any(_fusion_hazards(i.sync_scope, cg.sync_scope, prefix) == BREAK
+                   for i in members[g]):
+                return False
+
+            # A direct edge only fixes the order of `g` and `cg`, an indirect path
+            # would make the contracted DAG cyclic
+            return not (indirect(g, cg) or indirect(cg, g))
+
+        # Wild ClusterGroups (e.g., HaloTouches) never fuse, so they get no type
+        types = defaultdict(list)
+        for cg in cgroups:
+            if not cg.is_wild:
+                types[self._key(cg).type].append(cg)
+
+        for nodes in types.values():
+            groups = []
+            for cg in nodes:
+                g = next((g for g in groups if fusible(g, cg)), None)
+                if g is None:
+                    groups.append(cg)
+                else:
+                    head[cg] = g
+                    members[g].extend(members.pop(cg))
+
+        # Ready wild groups go first, as they would otherwise split the loops shared
+        # by the groups around them; then, stability
         def choose_element(queue, scheduled):
-            if not scheduled or len(queue) == 1:
-                return queue.pop()
+            g = min(queue, key=lambda g: (not g.is_wild, pos[g]))
+            queue.remove(g)
+            return g
 
-            k = self._key(scheduled[-1])
-            m = {i: self._key(i) for i in queue}
+        quotient = DAG(nodes=list(members),
+                       edges=[(g, h) for g in members for h in successors(g)])
+        return flatten(members[g] for g in quotient.topological_sort(choose_element))
 
-            # First of all, ensure we preserve the integrity of the current scope
-            candidates = [i for i in queue if k.last.ispace == m[i].first.ispace]
-
-            compatible = [i for i in candidates if k.last.guards == m[i].first.guards]
-            candidates = compatible or candidates
-
-            # If the current scope is over, we maximize fusion
-            fusible = [i for i in queue if k.itintervals == m[i].itintervals]
-            candidates = candidates or fusible
-
-            compatible = [i for i in candidates if k.syncs == m[i].syncs]
-            candidates = compatible or candidates
-
-            # Process the `weak` part of the key
-            for i in range(len(k.weak), -1, -1):
-                choosable = [e for e in candidates if m[e].weak[:i] == k.weak[:i]]
-                try:
-                    # Ensure stability
-                    e = min(choosable, key=lambda i: cgroups.index(i))
-                except ValueError:
-                    continue
-                queue.remove(e)
-                return e
-
-            # Fallback
-            e = min(queue, key=lambda i: cgroups.index(i))
-            queue.remove(e)
-            return e
-
-        return ClusterGroup(dag.topological_sort(choose_element), prefix)
-
-    def _build_dag(self, cgroups, prefix):
+    def _build_dag(self, cgroups, prefix, outputs=True):
         """
         A DAG representing the data dependences across the ClusterGroups within
-        a given scope.
+        a given scope. With `outputs=False`, output dependences not carried by
+        `prefix` are ignored, as they don't prevent fission.
         """
         prefix = frozenset(i.dim for i in as_tuple(prefix))
 
@@ -309,6 +374,8 @@ class Fusion(Queue):
                 fenced = fenced or cg1.scope.has_barrier
 
                 hazard = _fusion_hazards(cg0.sync_scope, cg1.sync_scope, prefix)
+                if hazard == OUTPUT and not outputs:
+                    hazard = NO_HAZARD
                 if not (hazard or fenced):
                     continue
 
@@ -322,9 +389,9 @@ class Fusion(Queue):
                     for cg2 in cgroups[n1+1:]:
                         dag.add_edge(cg1, cg2)
                     break
-                elif fenced or hazard == EDGE:
-                    # Any anti- and iaw-dependences impose that `cg1` follows `cg0`
-                    # and forbid any sort of fusion. Fences have the same effect
+                elif fenced or hazard in (EDGE, OUTPUT):
+                    # Any anti- and iaw-dependences impose that `cg1` follows `cg0`,
+                    # i.e. preserve program order. Fences have the same effect
                     dag.add_edge(cg0, cg1)
 
         return dag

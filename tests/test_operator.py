@@ -2294,6 +2294,25 @@ class TestLoopScheduling:
         readers = [c for c in clusters if f in c.scope.reads]
         assert readers[0].syncs == c1.syncs
 
+    def test_dtype_typed_topofuse(self):
+        """
+        Clusters of the same data type fuse across one of a different data type,
+        which would otherwise prevent their fusion.
+        """
+        grid = Grid(shape=(4, 4))
+
+        a, c = [Function(name=i, grid=grid) for i in 'ac']
+        b = Function(name='b', grid=grid, dtype=np.float64)
+
+        exprs = [LoweredEq(i) for i in lower_exprs([Eq(a, 1), Eq(b, 2), Eq(c, 3)])]
+        clusters = [Cluster(i, i.ispace) for i in exprs]
+
+        with timed_region('x'):
+            clusters = fuse(clusters, toposort=True)
+
+        assert len(clusters) == 2
+        assert [e.lhs.function for e in clusters[0].exprs] == [a, c]
+
     def test_wait_leaves_scope_untouched(self):
         """
         A wait on a Function orders its readers upon scheduling, but it is not

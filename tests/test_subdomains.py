@@ -417,10 +417,18 @@ class TestSubDomainScheduling:
         for v, v_ref in states:
             np.testing.assert_allclose(v.data, v_ref.data)
 
-    def test_topofuse_subdomain_order(self):
+    @pytest.mark.parametrize('split, du, dv', [
+        ('y', 'dx', 'dx'),
+        ('y', 'dx', 'dy'),
+        ('y', 'dy', 'dx'),
+        ('x', 'dx', 'dy'),
+        ('x', 'dy', 'dx'),
+    ])
+    def test_topofuse_subdomain_order(self, split, du, dv):
         """
         Ensure topofusion of independent equations over SubDomains does not depend
-        on their order, e.g. is not prevented by the HaloTouches of halo reads.
+        on their order, e.g. is not prevented by the HaloTouches of halo reads,
+        including when HaloTouch insertion differs between the Functions.
         """
 
         class Side(SubDomain):
@@ -430,8 +438,8 @@ class TestSubDomainScheduling:
                 super().__init__(**kwargs)
 
             def define(self, dimensions):
-                x, y = dimensions
-                return {x: x, y: (self.side, 4)}
+                return {d: (self.side, 4) if d.name == split else d
+                        for d in dimensions}
 
         grid = Grid(shape=(16, 16))
         sd0 = Side('left', name='sd0', grid=grid)
@@ -444,8 +452,8 @@ class TestSubDomainScheduling:
 
         u = TimeFunction(name='u', grid=grid)
         v = TimeFunction(name='v', grid=grid)
-        u0, u1 = (Eq(u.forward, f.dx, subdomain=sd) for sd in (sd0, sd1))
-        v0, v1 = (Eq(v.forward, g.dx, subdomain=sd) for sd in (sd0, sd1))
+        u0, u1 = (Eq(u.forward, getattr(f, du), subdomain=sd) for sd in (sd0, sd1))
+        v0, v1 = (Eq(v.forward, getattr(g, dv), subdomain=sd) for sd in (sd0, sd1))
 
         results = []
         for eqns in ([u0, v0, u1, v1], [u0, u1, v0, v1]):
