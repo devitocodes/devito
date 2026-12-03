@@ -3,12 +3,11 @@
 import os
 import re
 from contextlib import suppress
-from functools import lru_cache
 from mmap import PAGESIZE
 from pathlib import Path
 
 from devito.logger import is_log_enabled_for, perf
-from devito.tools import humanbytes
+from devito.tools import humanbytes, memoized_func
 
 __all__ = ['host_memory_available']
 
@@ -22,7 +21,7 @@ def _mount_path(value):
     return Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), value))
 
 
-@lru_cache(maxsize=1)
+@memoized_func
 def _cgroup_memory_mounts(mountinfo, fs):
     """Resolve the memory controller mounts described by mountinfo."""
     mounts = []
@@ -114,7 +113,7 @@ def _slurm_integer(value):
         return 0
 
 
-@lru_cache(maxsize=1)
+@memoized_func
 def _slurm_memory_bytes(memory, count='1', fallback_count=None):
     """Convert the selected Slurm memory request and local count to bytes."""
     units = _slurm_integer(count) or _slurm_integer(fallback_count)
