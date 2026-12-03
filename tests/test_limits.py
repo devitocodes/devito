@@ -69,7 +69,7 @@ def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path):
 
 
 @pytest.mark.parametrize('v1', [False, True])
-def test_cgroup_private_namespace(proc_self, tmp_path, v1):
+def test_cgroup_namespace_root(proc_self, tmp_path, v1):
     mount = tmp_path / 'memory'
     filesystem = 'cgroup cgroup rw,memory' if v1 else 'cgroup2 cgroup rw'
     (proc_self / 'mountinfo').write_text(
@@ -77,31 +77,52 @@ def test_cgroup_private_namespace(proc_self, tmp_path, v1):
     )
     (proc_self / 'cgroup').write_text('7:memory:/\n' if v1 else '0::/\n')
     write_memory(mount, 400, 168, v1=v1)
-    (mount / 'cgroup.procs').write_text(f'{os.getpid()}\n')
+
+    # The bind mount exposes the namespace root even without cgroup.procs.
+    assert [cap for cap, _ in limits._cgroup_memory_limits(proc_self)] == [400]
     assert limits._cgroup_memory_headroom(proc_self) == 232
 
-    (mount / 'cgroup.procs').write_text('')
+
+@pytest.mark.parametrize('v1', [False, True])
+def test_cgroup_nested_namespace(proc_self, tmp_path, v1):
+    mount = tmp_path / 'memory'
+    filesystem = 'cgroup cgroup rw,memory' if v1 else 'cgroup2 cgroup rw'
+    (proc_self / 'mountinfo').write_text(
+        f'1 2 0:44 /containers/123 {mount} rw - {filesystem}\n'
+    )
+    (proc_self / 'cgroup').write_text('7:memory:/step\n' if v1 else '0::/step\n')
+    write_memory(mount, 400, 168, v1=v1)
+    step = mount / 'step'
+    step.mkdir()
+    (step / 'cgroup.procs').write_text(f'{os.getpid()}\n')
+    assert limits._cgroup_memory_headroom(proc_self) == 232
+
+    (step / 'cgroup.procs').write_text('')
     assert limits._cgroup_memory_headroom(proc_self) is None
 
 
-@pytest.mark.parametrize('value, caps', [
-    (None, []),
-    ('max', []),
-    ('-1', []),
-    ('malformed', []),
-    ('0', [0]),
-    ('2048', [2048]),
+@pytest.mark.parametrize('value, usage, caps', [
+    (None, None, []),
+    ('max', None, []),
+    ('-1', None, []),
+    ('malformed', None, []),
+    ('0', None, [0]),
+    ('2048', None, [2048]),
+    ('2048', 'malformed', [2048]),
+    ('2048', '-1', [2048]),
 ])
-def test_cgroup_ceiling_without_usage(proc_self, tmp_path, value, caps):
+def test_cgroup_ceiling_without_usage(proc_self, tmp_path, value, usage, caps):
     mount = tmp_path / 'memory'
     mount.mkdir()
     (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {mount} rw - cgroup2 cgroup rw\n')
     (proc_self / 'cgroup').write_text('0::/\n')
     if value is not None:
         (mount / 'memory.max').write_text(value)
+    if usage is not None:
+        (mount / 'memory.current').write_text(usage)
 
     assert [cap for cap, _ in limits._cgroup_memory_limits(proc_self)] == caps
-    assert limits._cgroup_memory_headroom(proc_self) is None
+    assert limits._cgroup_memory_headroom(proc_self) == min(caps, default=None)
 
 
 @pytest.mark.parametrize('membership, root, filesystem', [

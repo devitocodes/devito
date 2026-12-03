@@ -29,22 +29,20 @@ def _cgroup_memory_mounts(mountinfo, fs):
     the `memory` superblock option identifies the memory controller.
     """
     mounts = []
-    for line in mountinfo.split('\n'):
-        location, _, superblock = line.partition(' - ')
-        try:
-            kind, _, options = superblock.split()[:3]
-        except ValueError:
+    for line in mountinfo.splitlines():
+        location, _, filesystem = line.partition(' - ')
+        location, filesystem = location.split(), filesystem.split()
+        if len(location) < 5 or len(filesystem) < 3:
             continue
+        kind, _, options = filesystem[:3]
         if kind != fs or (kind == 'cgroup' and 'memory' not in options.split(',')):
             continue
 
-        paths = location.split(' ', 5)[3:5]
-        if len(paths) == 2:
-            # Mountinfo escapes whitespace and backslashes as octal sequences.
-            mounts.append(tuple(
-                Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path))
-                for path in paths
-            ))
+        # Mountinfo escapes whitespace and backslashes as octal sequences.
+        mounts.append(tuple(
+            Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path))
+            for path in location[3:5]
+        ))
 
     return tuple(mounts)
 
@@ -81,26 +79,29 @@ def _cgroup_memory_limits(proc_self):
                               if v1 else ('memory.max', 'memory.current'))
 
     for root, mountpoint in _cgroup_memory_mounts(mountinfo, fs):
-        try:
-            directory = mountpoint / group.relative_to(root)
-        except ValueError:
+        if group == Path('/'):
+            # A private cgroup namespace reports its root as '/' even when
+            # mountinfo identifies the mount root by its host path.
+            relative = Path('.')
+        elif group.is_relative_to(root):
+            relative = group.relative_to(root)
+        else:
             # A container can see a bind mount of its cgroup subtree while
             # reporting its membership relative to a private cgroup root.
-            directory = mountpoint / group.relative_to('/')
+            relative = group.relative_to('/')
             try:
-                processes = (directory / 'cgroup.procs').read_text().split()
+                processes = (mountpoint / relative / 'cgroup.procs').read_text().split()
             except OSError:
                 continue
             if str(os.getpid()) not in processes:
                 continue
 
-        for path in (directory, *directory.parents):
+        for parent in (relative, *relative.parents):
+            path = mountpoint / parent
             with suppress(OSError, ValueError):
                 limit = int((path / limit_name).read_text())
                 if limit >= 0 and (not v1 or limit < _CGROUP_V1_UNLIMITED_BYTES):
                     yield limit, path / usage_name
-            if path == mountpoint:
-                break
 
 
 def _cgroup_memory_headroom(proc_self):
@@ -108,14 +109,15 @@ def _cgroup_memory_headroom(proc_self):
 
     Read the current limit and usage of the group and each visible ancestor.
     A parent's usage also includes sibling processes and cgroups.
-    Return None when no memory limit and usage can be read together.
+    Use the ceiling as an upper bound when usage is unavailable.
+    Return None when no finite ceiling is visible.
     """
     headrooms = []
     for limit, usage_file in _cgroup_memory_limits(proc_self):
+        headroom = limit
         with suppress(OSError, ValueError):
-            usage = int(usage_file.read_text())
-            if usage >= 0:
-                headrooms.append(max(0, limit - usage))
+            headroom -= max(0, int(usage_file.read_text()))
+        headrooms.append(max(0, headroom))
 
     return min(headrooms, default=None)
 
