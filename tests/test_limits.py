@@ -1,23 +1,22 @@
 import os
+import sys
 from mmap import PAGESIZE
+from pathlib import Path
+from subprocess import run
+from textwrap import dedent
 
 import pytest
 
-from devito import Eq, Function, Grid, Operator
-from devito.arch import ANYCPU, host_memory_available, limits
+from devito.arch import limits
 from devito.logger import PERF
-from devito.types import host_layer
 
 MIB = 2**20
 
 
 @pytest.fixture
-def proc_self(tmp_path, monkeypatch):
+def proc_self(tmp_path):
     proc = tmp_path / 'proc' / 'self'
     proc.mkdir(parents=True)
-    monkeypatch.setattr(limits, '_PROC_SELF', proc)
-    monkeypatch.delenv('SLURM_JOB_ID', raising=False)
-    monkeypatch.delenv('SLURM_JOBID', raising=False)
     return proc
 
 
@@ -31,24 +30,29 @@ def write_memory(group, limit, usage, *, v1=False):
         (group / 'memory.current').write_text(str(usage))
 
 
-def test_cgroup2_parent_headroom(proc_self, tmp_path):
+@pytest.mark.parametrize('root', ['/', '/slurm'])
+@pytest.mark.parametrize('v1', [False, True])
+def test_cgroup_parent_headroom(proc_self, tmp_path, root, v1):
     mount = tmp_path / 'memory with spaces'
     escaped_mount = str(mount).replace(' ', r'\040')
+    membership = '7:memory:' if v1 else '0::'
+    filesystem = 'cgroup cgroup rw,memory' if v1 else 'cgroup2 cgroup rw'
     (proc_self / 'mountinfo').write_text(
-        f'1 2 0:44 / {escaped_mount} rw - cgroup2 cgroup rw\n'
+        f'1 2 0:44 {root} {escaped_mount} rw - {filesystem}\n'
     )
-    (proc_self / 'cgroup').write_text('0::/slurm/job_42/step\n')
-    job = mount / 'slurm' / 'job_42'
-    write_memory(job / 'step', 800, 500)
-    write_memory(job, 1000, 900)
-    assert host_memory_available(2000) == 100
-    assert host_memory_available(50) == 50
+    (proc_self / 'cgroup').write_text(f'{membership}/slurm/job_42/step\n')
+    job = mount / Path('/slurm/job_42').relative_to(root)
+    write_memory(job / 'step', 800, 500, v1=v1)
+    write_memory(job, 1000, 900, v1=v1)
 
-    write_memory(job, 1000, 1100)
-    assert host_memory_available(2000) == 0
+    assert [cap for cap, _ in limits._cgroup_memory_limits(proc_self)] == [800, 1000]
+    assert limits._cgroup_memory_headroom(proc_self) == 100
+
+    write_memory(job, 1000, 1100, v1=v1)
+    assert limits._cgroup_memory_headroom(proc_self) == 0
 
 
-def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
+def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path):
     v1, v2 = tmp_path / 'memory', tmp_path / 'unified'
     (proc_self / 'mountinfo').write_text(
         f'1 2 0:44 / {v2} rw - cgroup2 cgroup rw\n'
@@ -57,27 +61,62 @@ def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
     (proc_self / 'cgroup').write_text('7:memory:/slurm/job_42/task\n0::/job_42\n')
     write_memory(v2 / 'job_42', 60, 10)
     write_memory(v1 / 'job_42' / 'task', 2**63 - PAGESIZE, 300, v1=True)
-    with caplog.at_level(PERF, logger='Devito'):
-        assert host_memory_available(2000) == 2000
-        assert 'Host memory budget' not in caplog.text
+    assert not list(limits._cgroup_memory_limits(proc_self))
+    assert limits._cgroup_memory_headroom(proc_self) is None
 
-        write_memory(v1 / 'job_42', 500, 375, v1=True)
-        assert host_memory_available(2000) == 125
-        assert caplog.messages[-1] == 'Host memory budget 125 B [cgroup]'
+    write_memory(v1 / 'job_42', 500, 375, v1=True)
+    assert limits._cgroup_memory_headroom(proc_self) == 125
 
 
-def test_cgroup2_private_namespace(proc_self, tmp_path):
+@pytest.mark.parametrize('v1', [False, True])
+def test_cgroup_private_namespace(proc_self, tmp_path, v1):
     mount = tmp_path / 'memory'
+    filesystem = 'cgroup cgroup rw,memory' if v1 else 'cgroup2 cgroup rw'
     (proc_self / 'mountinfo').write_text(
-        f'1 2 0:44 /containers/123 {mount} rw - cgroup2 cgroup rw\n'
+        f'1 2 0:44 /containers/123 {mount} rw - {filesystem}\n'
     )
-    (proc_self / 'cgroup').write_text('0::/\n')
-    write_memory(mount, 400, 168)
+    (proc_self / 'cgroup').write_text('7:memory:/\n' if v1 else '0::/\n')
+    write_memory(mount, 400, 168, v1=v1)
     (mount / 'cgroup.procs').write_text(f'{os.getpid()}\n')
-    assert host_memory_available(500) == 232
+    assert limits._cgroup_memory_headroom(proc_self) == 232
 
     (mount / 'cgroup.procs').write_text('')
-    assert host_memory_available(500) == 500
+    assert limits._cgroup_memory_headroom(proc_self) is None
+
+
+@pytest.mark.parametrize('value, caps', [
+    (None, []),
+    ('max', []),
+    ('-1', []),
+    ('malformed', []),
+    ('0', [0]),
+    ('2048', [2048]),
+])
+def test_cgroup_ceiling_without_usage(proc_self, tmp_path, value, caps):
+    mount = tmp_path / 'memory'
+    mount.mkdir()
+    (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {mount} rw - cgroup2 cgroup rw\n')
+    (proc_self / 'cgroup').write_text('0::/\n')
+    if value is not None:
+        (mount / 'memory.max').write_text(value)
+
+    assert [cap for cap, _ in limits._cgroup_memory_limits(proc_self)] == caps
+    assert limits._cgroup_memory_headroom(proc_self) is None
+
+
+@pytest.mark.parametrize('membership, root, filesystem', [
+    ('malformed', '/', 'cgroup2 cgroup rw'),
+    ('0::/job', '/', ''),
+    ('0::/job', '/elsewhere', 'cgroup2 cgroup rw'),
+    ('5:cpu:/job', '/', 'cgroup cgroup rw,cpu'),
+    ('0::/../job', '/', 'cgroup2 cgroup rw'),
+])
+def test_invalid_cgroup_metadata(proc_self, tmp_path, membership, root, filesystem):
+    mount = tmp_path / 'memory'
+    write_memory(mount, 0, 0)
+    (proc_self / 'cgroup').write_text(membership)
+    (proc_self / 'mountinfo').write_text(f'1 2 0:44 {root} {mount} rw - {filesystem}')
+    assert not list(limits._cgroup_memory_limits(proc_self))
 
 
 @pytest.mark.parametrize('env, mib', [
@@ -92,51 +131,48 @@ def test_cgroup2_private_namespace(proc_self, tmp_path):
     ({'SLURM_MEM_PER_GPU': '200', 'SLURM_GPUS_PER_NODE': '3'}, 600),
     ({'SLURM_MEM_PER_GPU': '200', 'SLURM_GPUS': '8'}, None),
 ])
-def test_slurm_allocation_budget(proc_self, monkeypatch, env, mib):
-    for key in ('SLURM_MEM_PER_NODE', 'SLURM_MEM_PER_CPU', 'SLURM_MEM_PER_GPU',
-                'SLURM_CPUS_ON_NODE', 'SLURM_GPUS_ON_NODE', 'SLURM_GPUS_PER_NODE'):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-
+def test_slurm_allocation_budget(env, mib):
     # A launcher may leave scheduler variables behind outside a job.
-    assert host_memory_available(1024 * MIB) == 1024 * MIB
-    monkeypatch.setenv('SLURM_JOB_ID', '42')
-    assert host_memory_available(1024 * MIB) == (mib or 1024) * MIB
+    assert limits._slurm_memory_limit(env) is None
+    expected = mib * MIB if mib is not None else None
+    assert limits._slurm_memory_limit(dict(env, SLURM_JOB_ID='42')) == expected
 
 
-def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch, caplog):
-    mount = tmp_path / 'memory'
-    (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {mount} rw - cgroup2 cgroup rw\n')
-    (proc_self / 'cgroup').write_text('0::/job_42\n')
-    monkeypatch.setenv('SLURM_JOB_ID', '42')
-    monkeypatch.setenv('SLURM_MEM_PER_NODE', '16')
-
-    write_memory(mount / 'job_42', 'max', 24 * MIB)
-    assert host_memory_available(1024 * MIB) == 16 * MIB
-    write_memory(mount / 'job_42', 48 * MIB, 24 * MIB)
-    assert host_memory_available(1024 * MIB) == 16 * MIB
-    write_memory(mount / 'job_42', 32 * MIB, 24 * MIB)
+@pytest.mark.parametrize('node, cgroup, slurm, budget, reason', [
+    (100, None, None, 100, None),
+    (100, None, 16, 16, 'slurm'),
+    (100, 24, 16, 16, 'slurm'),
+    (100, 8, 16, 8, 'cgroup'),
+    (2, 8, 4, 2, 'node'),
+])
+def test_host_memory_budget(caplog, node, cgroup, slurm, budget, reason):
     with caplog.at_level(PERF, logger='Devito'):
-        assert host_memory_available(1024 * MIB) == 8 * MIB
-        assert caplog.messages[-1] == 'Host memory budget 8 MB [cgroup]'
-
-        monkeypatch.setenv('SLURM_MEM_PER_NODE', '4')
-        assert host_memory_available(1024 * MIB) == 4 * MIB
-        assert caplog.messages[-1] == 'Host memory budget 4 MB [slurm]'
-
-        assert host_memory_available(2 * MIB) == 2 * MIB
-        assert caplog.messages[-1] == 'Host memory budget 2 MB [node]'
+        assert limits._host_memory_budget(node, cgroup, slurm) == budget
+    if reason is None:
+        assert not caplog.messages
+    else:
+        assert caplog.messages == [f'Host memory budget {budget} B [{reason}]']
 
 
-def test_operator_uses_local_host_budget(proc_self, monkeypatch):
-    grid = Grid(shape=(8, 8))
-    field = Function(name='field', grid=grid)
-    args = Operator(Eq(field, 1)).arguments()
-    monkeypatch.setattr(ANYCPU, 'memavail', lambda: 1024 * MIB)
-    monkeypatch.setattr(type(args.grid.distributor), 'nprocs_local', 4)
-    monkeypatch.setenv('SLURM_JOB_ID', '42')
-    monkeypatch.setenv('SLURM_MEM_PER_NODE', '64')
+def test_operator_host_budget():
+    script = dedent('''
+        from types import SimpleNamespace
 
-    consumed = args.nbytes_consumed_operator[host_layer]
-    assert args.nbytes_avail_mapper[host_layer] == 16 * MIB - consumed
+        from devito import Eq, Function, Grid, Operator
+        from devito.operator.operator import ArgumentsMap
+        from devito.types import host_layer
+
+        field = Function(name='field', grid=Grid(shape=(8, 8)))
+        op = Operator(Eq(field, 1))
+        args = op.arguments()
+        grid = SimpleNamespace(comm=args.comm,
+                               distributor=SimpleNamespace(nprocs_local=4))
+        local = ArgumentsMap(args, grid, op)
+        consumed = local.nbytes_consumed_operator[host_layer]
+        assert local.nbytes_avail_mapper[host_layer] == 2**20 - consumed
+    ''')
+    env = dict(os.environ, SLURM_JOB_ID='42', SLURM_MEM_PER_NODE='4', DEVITO_MPI='0')
+    run(
+        [sys.executable, '-c', script], cwd=Path(__file__).resolve().parents[1],
+        env=env, check=True, timeout=60
+    )

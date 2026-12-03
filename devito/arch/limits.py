@@ -9,7 +9,7 @@ from pathlib import Path
 from devito.logger import is_log_enabled_for, perf
 from devito.tools import humanbytes, memoized_func
 
-__all__ = ['host_memory_available']
+__all__ = ['cgroup_memory_limit', 'host_memory_available']
 
 _PROC_SELF = Path('/proc/self')
 # On 64-bit Linux, cgroup v1 uses the number of whole pages that fit
@@ -49,17 +49,13 @@ def _cgroup_memory_mounts(mountinfo, fs):
     return tuple(mounts)
 
 
-def _cgroup_memory_headroom():
-    """Return the tightest visible cgroup memory headroom in bytes.
-
-    Read the current limit and usage of the group and each visible ancestor.
-    Return None when no memory limit and usage can be read together.
-    """
+def _cgroup_memory_limits(proc_self):
+    """Yield each finite memory ceiling and its usage file up to the mount root."""
     try:
-        groups = (_PROC_SELF / 'cgroup').read_text(errors='surrogateescape')
-        mountinfo = (_PROC_SELF / 'mountinfo').read_text(errors='surrogateescape')
+        groups = (proc_self / 'cgroup').read_text(errors='surrogateescape')
+        mountinfo = (proc_self / 'mountinfo').read_text(errors='surrogateescape')
     except OSError:
-        return None
+        return
 
     # Each /proc/self/cgroup entry gives a hierarchy ID, a list of controllers,
     # and the process's group path. An empty list on hierarchy 0 denotes v2.
@@ -80,11 +76,10 @@ def _cgroup_memory_headroom():
     fs = 'cgroup' if v1 else 'cgroup2'
     group = memberships.get(fs)
     if group is None or not group.is_absolute() or '..' in group.parts:
-        return None
+        return
     limit_name, usage_name = (('memory.limit_in_bytes', 'memory.usage_in_bytes')
                               if v1 else ('memory.max', 'memory.current'))
 
-    headrooms = []
     for root, mountpoint in _cgroup_memory_mounts(mountinfo, fs):
         try:
             directory = mountpoint / group.relative_to(root)
@@ -99,19 +94,35 @@ def _cgroup_memory_headroom():
             if str(os.getpid()) not in processes:
                 continue
 
-        # A parent can have less headroom than the process's own group,
-        # since its usage also includes sibling processes and cgroups.
         for path in (directory, *directory.parents):
             with suppress(OSError, ValueError):
                 limit = int((path / limit_name).read_text())
                 if limit >= 0 and (not v1 or limit < _CGROUP_V1_UNLIMITED_BYTES):
-                    usage = int((path / usage_name).read_text())
-                    if usage >= 0:
-                        headrooms.append(max(0, limit - usage))
+                    yield limit, path / usage_name
             if path == mountpoint:
                 break
 
+
+def _cgroup_memory_headroom(proc_self):
+    """Return the tightest visible cgroup memory headroom in bytes.
+
+    Read the current limit and usage of the group and each visible ancestor.
+    A parent's usage also includes sibling processes and cgroups.
+    Return None when no memory limit and usage can be read together.
+    """
+    headrooms = []
+    for limit, usage_file in _cgroup_memory_limits(proc_self):
+        with suppress(OSError, ValueError):
+            usage = int(usage_file.read_text())
+            if usage >= 0:
+                headrooms.append(max(0, limit - usage))
+
     return min(headrooms, default=None)
+
+
+def cgroup_memory_limit():
+    """Return the tightest visible cgroup memory ceiling in bytes, or None."""
+    return min((limit for limit, _ in _cgroup_memory_limits(_PROC_SELF)), default=None)
 
 
 def _slurm_integer(value):
@@ -151,6 +162,18 @@ def _slurm_memory_limit(env):
     )
 
 
+def _host_memory_budget(node_available, cgroup, slurm):
+    limits = ((cgroup, 'cgroup'), (slurm, 'slurm'))
+    limits = tuple((limit, reason) for limit, reason in limits if limit is not None)
+    available, reason = min(
+        (*limits, (node_available, 'node')), key=lambda entry: entry[0]
+    )
+    if limits and is_log_enabled_for('PERF'):
+        perf(f'Host memory budget {humanbytes(available)} [{reason}]')
+
+    return available
+
+
 def host_memory_available(node_available):
     """
     Return available host memory in bytes.
@@ -164,15 +187,7 @@ def host_memory_available(node_available):
     systemd scope, so also apply any local allocation reported in the
     Slurm environment.
     """
-    limits = (
-        (_cgroup_memory_headroom(), 'cgroup'),
-        (_slurm_memory_limit(os.environ), 'slurm'),
+    return _host_memory_budget(
+        node_available, _cgroup_memory_headroom(_PROC_SELF),
+        _slurm_memory_limit(os.environ)
     )
-    limits = tuple((limit, reason) for limit, reason in limits if limit is not None)
-    available, reason = min(
-        (*limits, (node_available, 'node')), key=lambda entry: entry[0]
-    )
-    if limits and is_log_enabled_for('PERF'):
-        perf(f'Host memory budget {humanbytes(available)} [{reason}]')
-
-    return available
