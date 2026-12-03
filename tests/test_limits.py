@@ -63,7 +63,7 @@ def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
 
         write_memory(v1 / 'job_42', 500, 375, v1=True)
         assert host_memory_available(2000) == 125
-        assert caplog.messages[-1] == 'Host memory budget 125 B'
+        assert caplog.messages[-1] == 'Host memory budget 125 B [cgroup]'
 
 
 def test_cgroup2_private_namespace(proc_self, tmp_path):
@@ -119,11 +119,14 @@ def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch, caplog):
     write_memory(mount / 'job_42', 32 * MIB, 24 * MIB)
     with caplog.at_level(PERF, logger='Devito'):
         assert host_memory_available(1024 * MIB) == 8 * MIB
-        assert caplog.messages[-1] == 'Host memory budget 8 MB'
+        assert caplog.messages[-1] == 'Host memory budget 8 MB [cgroup]'
 
         monkeypatch.setenv('SLURM_MEM_PER_NODE', '4')
         assert host_memory_available(1024 * MIB) == 4 * MIB
-        assert caplog.messages[-1] == 'Host memory budget 4 MB'
+        assert caplog.messages[-1] == 'Host memory budget 4 MB [slurm]'
+
+        assert host_memory_available(2 * MIB) == 2 * MIB
+        assert caplog.messages[-1] == 'Host memory budget 2 MB [node]'
 
 
 def test_operator_uses_local_host_budget(proc_self, monkeypatch):

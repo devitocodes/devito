@@ -19,24 +19,32 @@ _CGROUP_V1_UNLIMITED_PAGES = (2**63 - 1) // PAGESIZE
 _CGROUP_V1_UNLIMITED_BYTES = _CGROUP_V1_UNLIMITED_PAGES * PAGESIZE
 
 
-def _mount_path(value):
-    # mountinfo escapes whitespace and backslashes as octal sequences.
-    return Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), value))
-
-
 @memoized_func
 def _cgroup_memory_mounts(mountinfo, fs):
-    """Resolve the memory controller mounts described by mountinfo."""
+    """
+    Return the root and mount point of each visible memory controller mount.
+
+    In `/proc/self/mountinfo`, the root is the part of the cgroup hierarchy
+    exposed at the mount point. A mount may expose only a subtree. In v1,
+    the `memory` superblock option identifies the memory controller.
+    """
     mounts = []
     for line in mountinfo.split('\n'):
-        mount, _, superblock = line.partition(' - ')
-        fields = mount.split(' ')
-        details = superblock.split()
-        if len(fields) < 5 or len(details) < 3 or details[0] != fs:
+        location, _, superblock = line.partition(' - ')
+        try:
+            kind, _, options = superblock.split()[:3]
+        except ValueError:
             continue
-        if fs == 'cgroup' and 'memory' not in details[2].split(','):
+        if kind != fs or (kind == 'cgroup' and 'memory' not in options.split(',')):
             continue
-        mounts.append(tuple(map(_mount_path, fields[3:5])))
+
+        paths = location.split(' ', 5)[3:5]
+        if len(paths) == 2:
+            # Mountinfo escapes whitespace and backslashes as octal sequences.
+            mounts.append(tuple(
+                Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path))
+                for path in paths
+            ))
 
     return tuple(mounts)
 
@@ -53,6 +61,8 @@ def _cgroup_memory_headroom():
     except OSError:
         return None
 
+    # Each /proc/self/cgroup entry gives a hierarchy ID, a list of controllers,
+    # and the process's group path. An empty list on hierarchy 0 denotes v2.
     memberships = {}
     for line in groups.split('\n'):
         fields = line.split(':', 2)
@@ -154,10 +164,15 @@ def host_memory_available(node_available):
     systemd scope, so also apply any local allocation reported in the
     Slurm environment.
     """
-    limits = (_cgroup_memory_headroom(), _slurm_memory_limit(os.environ))
-    limits = tuple(limit for limit in limits if limit is not None)
-    available = min((node_available, *limits))
+    limits = (
+        (_cgroup_memory_headroom(), 'cgroup'),
+        (_slurm_memory_limit(os.environ), 'slurm'),
+    )
+    limits = tuple((limit, reason) for limit, reason in limits if limit is not None)
+    available, reason = min(
+        (*limits, (node_available, 'node')), key=lambda entry: entry[0]
+    )
     if limits and is_log_enabled_for('PERF'):
-        perf(f'Host memory budget {humanbytes(available)}')
+        perf(f'Host memory budget {humanbytes(available)} [{reason}]')
 
     return available
