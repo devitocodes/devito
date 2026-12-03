@@ -12,8 +12,11 @@ from devito.tools import humanbytes, memoized_func
 __all__ = ['host_memory_available']
 
 _PROC_SELF = Path('/proc/self')
-# The 64-bit v1 controller uses page-aligned LONG_MAX for an unlimited cap.
-_CGROUP_V1_UNLIMITED = (2**63 - 1) // PAGESIZE * PAGESIZE
+# On 64-bit Linux, cgroup v1 uses the number of whole pages that fit
+# in LONG_MAX (2**63 - 1) bytes to represent an unlimited cap.
+# The memory.limit_in_bytes file reports the size of those pages in bytes.
+_CGROUP_V1_UNLIMITED_PAGES = (2**63 - 1) // PAGESIZE
+_CGROUP_V1_UNLIMITED_BYTES = _CGROUP_V1_UNLIMITED_PAGES * PAGESIZE
 
 
 def _mount_path(value):
@@ -91,7 +94,7 @@ def _cgroup_memory_headroom():
         for path in (directory, *directory.parents):
             with suppress(OSError, ValueError):
                 limit = int((path / limit_name).read_text())
-                if limit >= 0 and (not v1 or limit < _CGROUP_V1_UNLIMITED):
+                if limit >= 0 and (not v1 or limit < _CGROUP_V1_UNLIMITED_BYTES):
                     usage = int((path / usage_name).read_text())
                     if usage >= 0:
                         headrooms.append(max(0, limit - usage))
@@ -151,18 +154,10 @@ def host_memory_available(node_available):
     systemd scope, so also apply any local allocation reported in the
     Slurm environment.
     """
-    limits = {
-        source: limit for source, limit in (
-            ('cgroup headroom', _cgroup_memory_headroom()),
-            ('Slurm allocation', _slurm_memory_limit(os.environ)),
-        )
-        if limit is not None
-    }
-    available = min((node_available, *limits.values()))
+    limits = (_cgroup_memory_headroom(), _slurm_memory_limit(os.environ))
+    limits = tuple(limit for limit in limits if limit is not None)
+    available = min((node_available, *limits))
     if limits and is_log_enabled_for('PERF'):
-        details = ', '.join(f'{source} {humanbytes(limit)}'
-                            for source, limit in limits.items())
-        perf(f'Host memory budget {humanbytes(available)} '
-             f'(node available {humanbytes(node_available)}, {details})')
+        perf(f'Host memory budget {humanbytes(available)}')
 
     return available

@@ -1,4 +1,5 @@
 import os
+from mmap import PAGESIZE
 
 import pytest
 
@@ -53,14 +54,14 @@ def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
                                       'rw,memory\n')
     (proc_self / 'cgroup').write_text('7:memory:/slurm/job_42/task\n0::/job_42\n')
     write_memory(v2 / 'job_42', 60, 10)
-    write_memory(v1 / 'job_42' / 'task', 9223372036854771712, 300, v1=True)
+    write_memory(v1 / 'job_42' / 'task', 2**63 - PAGESIZE, 300, v1=True)
     with caplog.at_level(PERF, logger='Devito'):
         assert host_memory_available(2000) == 2000
         assert 'Host memory budget' not in caplog.text
 
         write_memory(v1 / 'job_42', 500, 375, v1=True)
         assert host_memory_available(2000) == 125
-        assert 'cgroup headroom 125 B' in caplog.text
+        assert caplog.messages[-1] == 'Host memory budget 125 B'
 
 
 def test_cgroup2_private_namespace(proc_self, tmp_path):
@@ -115,12 +116,11 @@ def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch, caplog):
     write_memory(mount / 'job_42', 32 * MIB, 24 * MIB)
     with caplog.at_level(PERF, logger='Devito'):
         assert host_memory_available(1024 * MIB) == 8 * MIB
-        assert 'Host memory budget 8 MB' in caplog.text
-        assert 'cgroup headroom 8 MB, Slurm allocation 16 MB' in caplog.text
+        assert caplog.messages[-1] == 'Host memory budget 8 MB'
 
         monkeypatch.setenv('SLURM_MEM_PER_NODE', '4')
         assert host_memory_available(1024 * MIB) == 4 * MIB
-        assert 'Host memory budget 4 MB' in caplog.text
+        assert caplog.messages[-1] == 'Host memory budget 4 MB'
 
 
 def test_operator_uses_local_host_budget(proc_self, monkeypatch):
