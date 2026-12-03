@@ -3,11 +3,18 @@
 import os
 import re
 from contextlib import suppress
+from functools import lru_cache
+from mmap import PAGESIZE
 from pathlib import Path
+
+from devito.logger import is_log_enabled_for, perf
+from devito.tools import humanbytes
 
 __all__ = ['host_memory_available']
 
 _PROC_SELF = Path('/proc/self')
+# The 64-bit v1 controller uses page-aligned LONG_MAX for an unlimited cap.
+_CGROUP_V1_UNLIMITED = (2**63 - 1) // PAGESIZE * PAGESIZE
 
 
 def _mount_path(value):
@@ -15,15 +22,32 @@ def _mount_path(value):
     return Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), value))
 
 
+@lru_cache(maxsize=1)
+def _cgroup_memory_mounts(mountinfo, fs):
+    """Resolve the memory controller mounts described by mountinfo."""
+    mounts = []
+    for line in mountinfo.split('\n'):
+        mount, _, superblock = line.partition(' - ')
+        fields = mount.split(' ')
+        details = superblock.split()
+        if len(fields) < 5 or len(details) < 3 or details[0] != fs:
+            continue
+        if fs == 'cgroup' and 'memory' not in details[2].split(','):
+            continue
+        mounts.append(tuple(map(_mount_path, fields[3:5])))
+
+    return tuple(mounts)
+
+
 def _cgroup_memory_headroom():
     """Return the tightest visible cgroup memory headroom in bytes.
 
-    Account for usage in the current group and each visible ancestor. Return
-    None when no memory limit and usage can be read together.
+    Read the current limit and usage of the group and each visible ancestor.
+    Return None when no memory limit and usage can be read together.
     """
     try:
         groups = (_PROC_SELF / 'cgroup').read_text(errors='surrogateescape')
-        mounts = (_PROC_SELF / 'mountinfo').read_text(errors='surrogateescape')
+        mountinfo = (_PROC_SELF / 'mountinfo').read_text(errors='surrogateescape')
     except OSError:
         return None
 
@@ -49,15 +73,7 @@ def _cgroup_memory_headroom():
                               if v1 else ('memory.max', 'memory.current'))
 
     headrooms = []
-    for line in mounts.split('\n'):
-        mount, _, superblock = line.partition(' - ')
-        fields = mount.split(' ')
-        details = superblock.split()
-        if len(fields) < 5 or len(details) < 3 or details[0] != fs:
-            continue
-        if v1 and 'memory' not in details[2].split(','):
-            continue
-        root, mountpoint = map(_mount_path, fields[3:5])
+    for root, mountpoint in _cgroup_memory_mounts(mountinfo, fs):
         try:
             directory = mountpoint / group.relative_to(root)
         except ValueError:
@@ -76,25 +92,34 @@ def _cgroup_memory_headroom():
         for path in (directory, *directory.parents):
             with suppress(OSError, ValueError):
                 limit = int((path / limit_name).read_text())
-                usage = int((path / usage_name).read_text())
-                if limit >= 0 and usage >= 0:
-                    headrooms.append(max(0, limit - usage))
+                if limit >= 0 and (not v1 or limit < _CGROUP_V1_UNLIMITED):
+                    usage = int((path / usage_name).read_text())
+                    if usage >= 0:
+                        headrooms.append(max(0, limit - usage))
             if path == mountpoint:
                 break
 
     return min(headrooms, default=None)
 
 
-def _slurm_integer(env, name):
+def _slurm_integer(value):
     """Read a nonnegative Slurm memory size or resource count.
 
     Zero represents an unset, invalid, or negative field. Callers treat zero
     as an unspecified budget or count.
     """
     try:
-        return max(0, int(env.get(name, '0')))
+        return max(0, int(value or '0'))
     except ValueError:
         return 0
+
+
+@lru_cache(maxsize=1)
+def _slurm_memory_bytes(memory, count='1', fallback_count=None):
+    """Convert the selected Slurm memory request and local count to bytes."""
+    units = _slurm_integer(count) or _slurm_integer(fallback_count)
+    budget = _slurm_integer(memory) * units
+    return budget * 2**20 if budget else None
 
 
 def _slurm_memory_limit(env):
@@ -102,16 +127,16 @@ def _slurm_memory_limit(env):
         return None
 
     if 'SLURM_MEM_PER_NODE' in env:
-        budget = _slurm_integer(env, 'SLURM_MEM_PER_NODE')
-    elif 'SLURM_MEM_PER_CPU' in env:
-        budget = (_slurm_integer(env, 'SLURM_MEM_PER_CPU') *
-                  _slurm_integer(env, 'SLURM_CPUS_ON_NODE'))
-    else:
-        gpus = (_slurm_integer(env, 'SLURM_GPUS_ON_NODE') or
-                _slurm_integer(env, 'SLURM_GPUS_PER_NODE'))
-        budget = _slurm_integer(env, 'SLURM_MEM_PER_GPU') * gpus
+        return _slurm_memory_bytes(env['SLURM_MEM_PER_NODE'])
+    if 'SLURM_MEM_PER_CPU' in env:
+        return _slurm_memory_bytes(
+            env['SLURM_MEM_PER_CPU'], env.get('SLURM_CPUS_ON_NODE')
+        )
 
-    return budget * 2**20 if budget else None
+    return _slurm_memory_bytes(
+        env.get('SLURM_MEM_PER_GPU'), env.get('SLURM_GPUS_ON_NODE'),
+        env.get('SLURM_GPUS_PER_NODE')
+    )
 
 
 def host_memory_available(node_available):
@@ -127,5 +152,18 @@ def host_memory_available(node_available):
     systemd scope, so also apply any local allocation reported in the
     Slurm environment.
     """
-    limits = (node_available, _cgroup_memory_headroom(), _slurm_memory_limit(os.environ))
-    return min(limit for limit in limits if limit is not None)
+    limits = {
+        source: limit for source, limit in (
+            ('cgroup headroom', _cgroup_memory_headroom()),
+            ('Slurm allocation', _slurm_memory_limit(os.environ)),
+        )
+        if limit is not None
+    }
+    available = min((node_available, *limits.values()))
+    if limits and is_log_enabled_for('PERF'):
+        details = ', '.join(f'{source} {humanbytes(limit)}'
+                            for source, limit in limits.items())
+        perf(f'Host memory budget {humanbytes(available)} '
+             f'(node available {humanbytes(node_available)}, {details})')
+
+    return available

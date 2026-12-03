@@ -4,6 +4,7 @@ import pytest
 
 from devito import Eq, Function, Grid, Operator
 from devito.arch import ANYCPU, host_memory_available, limits
+from devito.logger import PERF
 from devito.types import host_layer
 
 MIB = 2**20
@@ -45,16 +46,21 @@ def test_cgroup2_parent_headroom(proc_self, tmp_path):
     assert host_memory_available(2000) == 0
 
 
-def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path):
+def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path, caplog):
     v1, v2 = tmp_path / 'memory', tmp_path / 'unified'
     (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {v2} rw - cgroup2 cgroup rw\n'
                                       f'3 2 0:45 /slurm {v1} rw - cgroup cgroup '
                                       'rw,memory\n')
     (proc_self / 'cgroup').write_text('7:memory:/slurm/job_42/task\n0::/job_42\n')
     write_memory(v2 / 'job_42', 60, 10)
-    write_memory(v1 / 'job_42', 500, 375, v1=True)
     write_memory(v1 / 'job_42' / 'task', 9223372036854771712, 300, v1=True)
-    assert host_memory_available(2000) == 125
+    with caplog.at_level(PERF, logger='Devito'):
+        assert host_memory_available(2000) == 2000
+        assert 'Host memory budget' not in caplog.text
+
+        write_memory(v1 / 'job_42', 500, 375, v1=True)
+        assert host_memory_available(2000) == 125
+        assert 'cgroup headroom 125 B' in caplog.text
 
 
 def test_cgroup2_private_namespace(proc_self, tmp_path):
@@ -95,7 +101,7 @@ def test_slurm_allocation_budget(proc_self, monkeypatch, env, mib):
     assert host_memory_available(1024 * MIB) == (mib or 1024) * MIB
 
 
-def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch):
+def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch, caplog):
     mount = tmp_path / 'memory'
     (proc_self / 'mountinfo').write_text(f'1 2 0:44 / {mount} rw - cgroup2 cgroup rw\n')
     (proc_self / 'cgroup').write_text('0::/job_42\n')
@@ -107,7 +113,14 @@ def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch):
     write_memory(mount / 'job_42', 48 * MIB, 24 * MIB)
     assert host_memory_available(1024 * MIB) == 16 * MIB
     write_memory(mount / 'job_42', 32 * MIB, 24 * MIB)
-    assert host_memory_available(1024 * MIB) == 8 * MIB
+    with caplog.at_level(PERF, logger='Devito'):
+        assert host_memory_available(1024 * MIB) == 8 * MIB
+        assert 'Host memory budget 8 MB' in caplog.text
+        assert 'cgroup headroom 8 MB, Slurm allocation 16 MB' in caplog.text
+
+        monkeypatch.setenv('SLURM_MEM_PER_NODE', '4')
+        assert host_memory_available(1024 * MIB) == 4 * MIB
+        assert 'Host memory budget 4 MB' in caplog.text
 
 
 def test_operator_uses_local_host_budget(proc_self, monkeypatch):
