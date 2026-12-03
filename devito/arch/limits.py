@@ -118,9 +118,14 @@ def host_memory_available(node_available):
     """
     Return available host memory in bytes.
 
-    Cgroups provide the remaining bytes under the kernel's limit. Slurm
-    environment variables provide an allocation budget, which can apply
-    independently of a visible cgroup limit.
+    Cgroup headroom accounts for usage in the process's group and its
+    visible ancestors. Slurm's `task/cgroup` plugin applies the job's RAM
+    limit through cgroups when `ConstrainRAMSpace` is enabled.
+
+    Slurm can also enforce an allocation through job accounting
+    (`OverMemoryKill`). A visible cgroup cap can come from a container or
+    systemd scope, so also apply any local allocation reported in the
+    Slurm environment.
     """
     limits = (node_available, _cgroup_memory_headroom(), _slurm_memory_limit(os.environ))
     return min(limit for limit in limits if limit is not None)
