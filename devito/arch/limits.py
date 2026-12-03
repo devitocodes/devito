@@ -16,6 +16,11 @@ def _mount_path(value):
 
 
 def _cgroup_memory_headroom():
+    """Return the tightest visible cgroup memory headroom in bytes.
+
+    Account for usage in the current group and each visible ancestor. Return
+    None when no memory limit and usage can be read together.
+    """
     try:
         groups = (_PROC_SELF / 'cgroup').read_text(errors='surrogateescape')
         mounts = (_PROC_SELF / 'mountinfo').read_text(errors='surrogateescape')
@@ -81,6 +86,11 @@ def _cgroup_memory_headroom():
 
 
 def _slurm_integer(env, name):
+    """Read a nonnegative Slurm memory size or resource count.
+
+    Zero represents an unset, invalid, or negative field. Callers treat zero
+    as an unspecified budget or count.
+    """
     try:
         return max(0, int(env.get(name, '0')))
     except ValueError:
@@ -106,9 +116,11 @@ def _slurm_memory_limit(env):
 
 def host_memory_available(node_available):
     """
-    Clamp available node RAM to visible cgroup headroom and the local Slurm
-    allocation, in bytes. Slurm's environment describes a capacity budget.
-    Current usage is available through the memory controller.
+    Return available host memory in bytes.
+
+    Cgroups provide the remaining bytes under the kernel's limit. Slurm
+    environment variables provide an allocation budget, which can apply
+    independently of a visible cgroup limit.
     """
     limits = (node_available, _cgroup_memory_headroom(), _slurm_memory_limit(os.environ))
     return min(limit for limit in limits if limit is not None)

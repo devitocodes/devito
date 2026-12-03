@@ -12,9 +12,9 @@ import sympy
 from sympy import sympify
 
 from devito.arch import (
-    ANYCPU, Device, compiler_registry, get_visible_devices, platform_registry
+    ANYCPU, Device, compiler_registry, get_visible_devices, host_memory_available,
+    platform_registry
 )
-from devito.arch.limits import host_memory_available
 from devito.data import default_allocator
 from devito.exceptions import (
     CompilationError, ExecutionError, InvalidArgument, InvalidOperator

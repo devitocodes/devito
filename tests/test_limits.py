@@ -3,7 +3,7 @@ import os
 import pytest
 
 from devito import Eq, Function, Grid, Operator
-from devito.arch import ANYCPU, limits
+from devito.arch import ANYCPU, host_memory_available, limits
 from devito.types import host_layer
 
 MIB = 2**20
@@ -38,11 +38,11 @@ def test_cgroup2_parent_headroom(proc_self, tmp_path):
     job = mount / 'slurm' / 'job_42'
     write_memory(job / 'step', 800, 500)
     write_memory(job, 1000, 900)
-    assert limits.host_memory_available(2000) == 100
-    assert limits.host_memory_available(50) == 50
+    assert host_memory_available(2000) == 100
+    assert host_memory_available(50) == 50
 
     write_memory(job, 1000, 1100)
-    assert limits.host_memory_available(2000) == 0
+    assert host_memory_available(2000) == 0
 
 
 def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path):
@@ -54,7 +54,7 @@ def test_cgroup1_memory_in_hybrid_hierarchy(proc_self, tmp_path):
     write_memory(v2 / 'job_42', 60, 10)
     write_memory(v1 / 'job_42', 500, 375, v1=True)
     write_memory(v1 / 'job_42' / 'task', 9223372036854771712, 300, v1=True)
-    assert limits.host_memory_available(2000) == 125
+    assert host_memory_available(2000) == 125
 
 
 def test_cgroup2_private_namespace(proc_self, tmp_path):
@@ -64,15 +64,16 @@ def test_cgroup2_private_namespace(proc_self, tmp_path):
     (proc_self / 'cgroup').write_text('0::/\n')
     write_memory(mount, 400, 168)
     (mount / 'cgroup.procs').write_text(f'{os.getpid()}\n')
-    assert limits.host_memory_available(500) == 232
+    assert host_memory_available(500) == 232
 
     (mount / 'cgroup.procs').write_text('')
-    assert limits.host_memory_available(500) == 500
+    assert host_memory_available(500) == 500
 
 
 @pytest.mark.parametrize('env, mib', [
     ({}, None),
     ({'SLURM_MEM_PER_NODE': '0'}, None),
+    ({'SLURM_MEM_PER_NODE': '-1'}, None),
     ({'SLURM_MEM_PER_NODE': 'unavailable'}, None),
     ({'SLURM_MEM_PER_NODE': '640'}, 640),
     ({'SLURM_MEM_PER_CPU': '100', 'SLURM_CPUS_ON_NODE': '4',
@@ -89,9 +90,9 @@ def test_slurm_allocation_budget(proc_self, monkeypatch, env, mib):
         monkeypatch.setenv(key, value)
 
     # A launcher may leave scheduler variables behind outside a job.
-    assert limits.host_memory_available(1024 * MIB) == 1024 * MIB
+    assert host_memory_available(1024 * MIB) == 1024 * MIB
     monkeypatch.setenv('SLURM_JOB_ID', '42')
-    assert limits.host_memory_available(1024 * MIB) == (mib or 1024) * MIB
+    assert host_memory_available(1024 * MIB) == (mib or 1024) * MIB
 
 
 def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch):
@@ -102,9 +103,11 @@ def test_cgroup_and_slurm(proc_self, tmp_path, monkeypatch):
     monkeypatch.setenv('SLURM_MEM_PER_NODE', '16')
 
     write_memory(mount / 'job_42', 'max', 24 * MIB)
-    assert limits.host_memory_available(1024 * MIB) == 16 * MIB
+    assert host_memory_available(1024 * MIB) == 16 * MIB
+    write_memory(mount / 'job_42', 48 * MIB, 24 * MIB)
+    assert host_memory_available(1024 * MIB) == 16 * MIB
     write_memory(mount / 'job_42', 32 * MIB, 24 * MIB)
-    assert limits.host_memory_available(1024 * MIB) == 8 * MIB
+    assert host_memory_available(1024 * MIB) == 8 * MIB
 
 
 def test_operator_uses_local_host_budget(proc_self, monkeypatch):
