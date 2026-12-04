@@ -2,132 +2,113 @@
 
 import os
 import re
-from contextlib import suppress
-from mmap import PAGESIZE
+from functools import partial
 from pathlib import Path
 
+from psutil import virtual_memory
+
 from devito.logger import is_log_enabled_for, perf
-from devito.tools import humanbytes, memoized_func
+from devito.tools import humanbytes
 
 __all__ = ['cgroup_memory_limit', 'host_memory_available']
 
-_PROC_SELF = Path('/proc/self')
-# On 64-bit Linux, cgroup v1 uses the number of whole pages that fit
-# in LONG_MAX (2**63 - 1) bytes to represent an unlimited cap.
-# The memory.limit_in_bytes file reports the size of those pages in bytes.
-_CGROUP_V1_UNLIMITED_PAGES = (2**63 - 1) // PAGESIZE
-_CGROUP_V1_UNLIMITED_BYTES = _CGROUP_V1_UNLIMITED_PAGES * PAGESIZE
+
+def is_memory_mount(entry, groups):
+    """Select valid mounts that expose the process's memory controller"""
+    location, filesystem = entry
+    # Check if the fields are valid
+    if len(location) >= 5 and len(filesystem) >= 3:
+        fstype, _, options = filesystem[:3]
+        return fstype in groups and (
+            fstype == 'cgroup2' or 'memory' in options.split(',')
+        )
+    return False
 
 
-@memoized_func
-def _cgroup_memory_mounts(mountinfo, fs):
+def cgroup_memory_query():
+    """Estimate a host memory budget and usage in bytes for every known cgroup
+
+    Never change the `_proc_self` kwarg, it is only required for testing
     """
-    Return the root and mount point of each visible memory controller mount.
-
-    In `/proc/self/mountinfo`, the root is the part of the cgroup hierarchy
-    exposed at the mount point. A mount may expose only a subtree. In v1,
-    the `memory` superblock option identifies the memory controller.
-    """
-    mounts = []
-    for line in mountinfo.splitlines():
-        location, _, filesystem = line.partition(' - ')
-        location, filesystem = location.split(), filesystem.split()
-        if len(location) < 5 or len(filesystem) < 3:
-            continue
-        kind, _, options = filesystem[:3]
-        if kind != fs or (kind == 'cgroup' and 'memory' not in options.split(',')):
-            continue
-
-        # Mountinfo escapes whitespace and backslashes as octal sequences.
-        mounts.append(tuple(
-            Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path))
-            for path in location[3:5]
-        ))
-
-    return tuple(mounts)
-
-
-def _cgroup_memory_limits(proc_self):
-    """Yield each finite memory ceiling and its usage file up to the mount root."""
+    # Read physical capacity and process cgroup metadata
     try:
-        groups = (proc_self / 'cgroup').read_text(errors='surrogateescape')
-        mountinfo = (proc_self / 'mountinfo').read_text(errors='surrogateescape')
+        memberships = Path('/proc/self/cgroup').read_text().splitlines()
+        mounts = Path('/proc/self/mountinfo').read_text().splitlines()
     except OSError:
-        return
+        memberships = mounts = []
 
-    # Each /proc/self/cgroup entry gives a hierarchy ID, a list of controllers,
-    # and the process's group path. An empty list on hierarchy 0 denotes v2.
-    memberships = {}
-    for line in groups.split('\n'):
-        fields = line.split(':', 2)
-        if len(fields) != 3:
-            continue
-        hierarchy, controllers, group = fields
-        if 'memory' in controllers.split(','):
-            memberships['cgroup'] = Path(group)
-        elif hierarchy == '0' and not controllers:
-            memberships['cgroup2'] = Path(group)
+    # Identify membership in unified or v1 memory hierarchies
+    groups = {}
+    memberships = [line.split(':', 2) for line in memberships]
+    for hierarchy, controllers, path in (i for i in memberships if len(i) == 3):
+        if hierarchy == '0' and not controllers:
+            groups['cgroup2'] = Path(path)
+        elif 'memory' in controllers.split(','):
+            groups['cgroup'] = Path(path)
 
-    # On a hybrid system, the memory controller belongs to a single
-    # hierarchy. A v1 memory membership takes precedence.
-    v1 = 'cgroup' in memberships
-    fs = 'cgroup' if v1 else 'cgroup2'
-    group = memberships.get(fs)
-    if group is None or not group.is_absolute() or '..' in group.parts:
-        return
-    limit_name, usage_name = (('memory.limit_in_bytes', 'memory.usage_in_bytes')
-                              if v1 else ('memory.max', 'memory.current'))
+    # Select the memory mounts
+    mounts = filter(
+        partial(is_memory_mount, groups=groups), [
+            (location.split(), filesystem.split())
+            for location, _, filesystem in (line.partition(' - ') for line in mounts)
+        ]
+    )
 
-    for root, mountpoint in _cgroup_memory_mounts(mountinfo, fs):
-        if group == Path('/'):
-            # A private cgroup namespace reports its root as '/' even when
-            # mountinfo identifies the mount root by its host path.
-            relative = Path('.')
-        elif group.is_relative_to(root):
-            relative = group.relative_to(root)
-        else:
-            # A container can see a bind mount of its cgroup subtree while
-            # reporting its membership relative to a private cgroup root.
-            relative = group.relative_to('/')
-            try:
-                processes = (mountpoint / relative / 'cgroup.procs').read_text().split()
-            except OSError:
-                continue
-            if str(os.getpid()) not in processes:
-                continue
+    # Resolve escaped mount paths and enumerate visible cgroup ancestors
+    limit_files = []
+    for location, filesystem in mounts:
+        group = groups[filesystem[0]]
+        root, mount = [
+            Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), i))
+            for i in location[3:5]
+        ]
+        valid_group = group.is_absolute() and '..' not in group.parts
+        if valid_group and (group == Path('/') or group.is_relative_to(root)):
+            if group == Path('/'):  # noqa: SIM108
+                relative = Path('.')
+            else:
+                relative = group.relative_to(root)
+            # NOTE:
+            # Maximum memory allowed resides in memory.max or memory.limit_in_bytes
+            # Current memory usage resides in memory.current or memory.usage_in_bytes
+            if filesystem[0] == 'cgroup2':
+                filename = ('memory.max', 'memory.current')
+            else:
+                filename = ('memory.limit_in_bytes', 'memory.usage_in_bytes')
+            limit_files.extend(
+                (mount / parent / filename[0], mount / parent / filename[1])
+                for parent in (relative, *relative.parents)
+            )
 
-        for parent in (relative, *relative.parents):
-            path = mountpoint / parent
-            with suppress(OSError, ValueError):
-                limit = int((path / limit_name).read_text())
-                if limit >= 0 and (not v1 or limit < _CGROUP_V1_UNLIMITED_BYTES):
-                    yield limit, path / usage_name
+    # Read capacity limits and usage falling back to those reported psutil
+    state = virtual_memory()
+    result = [(state.total, state.used)]
+    for path in limit_files:
+        try:
+            limit = path[0].read_text().strip()
+        except OSError:
+            limit = ''
+        try:
+            used = path[1].read_text().strip()
+        except OSError:
+            used = 0
+        if limit.isdecimal():
+            result.append((int(limit), int(used)))
 
-
-def _cgroup_memory_headroom(proc_self):
-    """Return the tightest visible cgroup memory headroom in bytes.
-
-    Read the current limit and usage of the group and each visible ancestor.
-    A parent's usage also includes sibling processes and cgroups.
-    Use the ceiling as an upper bound when usage is unavailable.
-    Return None when no finite ceiling is visible.
-    """
-    headrooms = []
-    for limit, usage_file in _cgroup_memory_limits(proc_self):
-        headroom = limit
-        with suppress(OSError, ValueError):
-            headroom -= max(0, int(usage_file.read_text()))
-        headrooms.append(max(0, headroom))
-
-    return min(headrooms, default=None)
+    return result
 
 
 def cgroup_memory_limit():
-    """Return the tightest visible cgroup memory ceiling in bytes, or None."""
-    return min((limit for limit, _ in _cgroup_memory_limits(_PROC_SELF)), default=None)
+    """Return the lowest known cgroup memory ceiling in bytes"""
+    return min(cgroup_memory_query())[0]
 
 
-def _slurm_integer(value):
+def cgroup_memory_headroom():
+    """Return the smallest available cgroup memory headroom in bytes"""
+    return min(limit - used for limit, used in cgroup_memory_query())
+
+
+def slurm_integer(value):
     """Read a nonnegative Slurm memory size or resource count.
 
     Zero represents an unset, invalid, or negative field. Callers treat zero
@@ -139,32 +120,32 @@ def _slurm_integer(value):
         return 0
 
 
-@memoized_func
-def _slurm_memory_bytes(memory, count='1', fallback_count=None):
+def slurm_memory_bytes(memory, count='1', fallback_count=None):
     """Convert the selected Slurm memory request and local count to bytes."""
-    units = _slurm_integer(count) or _slurm_integer(fallback_count)
-    budget = _slurm_integer(memory) * units
+    units = slurm_integer(count) or slurm_integer(fallback_count)
+    budget = slurm_integer(memory) * units
     return budget * 2**20 if budget else None
 
 
-def _slurm_memory_limit(env):
+def slurm_memory_limit():
+    env = os.environ
     if not (env.get('SLURM_JOB_ID') or env.get('SLURM_JOBID')):
         return None
 
     if 'SLURM_MEM_PER_NODE' in env:
-        return _slurm_memory_bytes(env['SLURM_MEM_PER_NODE'])
+        return slurm_memory_bytes(env['SLURM_MEM_PER_NODE'])
     if 'SLURM_MEM_PER_CPU' in env:
-        return _slurm_memory_bytes(
+        return slurm_memory_bytes(
             env['SLURM_MEM_PER_CPU'], env.get('SLURM_CPUS_ON_NODE')
         )
 
-    return _slurm_memory_bytes(
+    return slurm_memory_bytes(
         env.get('SLURM_MEM_PER_GPU'), env.get('SLURM_GPUS_ON_NODE'),
         env.get('SLURM_GPUS_PER_NODE')
     )
 
 
-def _host_memory_budget(node_available, cgroup, slurm):
+def host_memory_budget(node_available, cgroup, slurm):
     limits = ((cgroup, 'cgroup'), (slurm, 'slurm'))
     limits = tuple((limit, reason) for limit, reason in limits if limit is not None)
     available, reason = min(
@@ -176,7 +157,7 @@ def _host_memory_budget(node_available, cgroup, slurm):
     return available
 
 
-def host_memory_available(node_available):
+def host_memory_available():
     """
     Return available host memory in bytes.
 
@@ -189,7 +170,6 @@ def host_memory_available(node_available):
     systemd scope, so also apply any local allocation reported in the
     Slurm environment.
     """
-    return _host_memory_budget(
-        node_available, _cgroup_memory_headroom(_PROC_SELF),
-        _slurm_memory_limit(os.environ)
+    return host_memory_budget(
+        virtual_memory().available, cgroup_memory_headroom(), slurm_memory_limit()
     )
