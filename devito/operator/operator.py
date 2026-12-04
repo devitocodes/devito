@@ -12,7 +12,8 @@ import sympy
 from sympy import sympify
 
 from devito.arch import (
-    ANYCPU, Device, compiler_registry, get_visible_devices, platform_registry
+    Device, compiler_registry, get_visible_devices, host_memory_available,
+    platform_registry
 )
 from devito.data import default_allocator
 from devito.exceptions import (
@@ -1516,7 +1517,7 @@ class ArgumentsMap(dict):
             nproc = self.grid.distributor.nprocs_local
         except AttributeError:
             nproc = 1
-        mapper[host_layer] = int(ANYCPU.memavail() / nproc)
+        mapper[host_layer] = host_memory_available() // nproc
 
         for layer in (host_layer, device_layer):
             if mapper.get(layer) is not None:

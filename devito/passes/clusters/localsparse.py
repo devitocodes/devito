@@ -80,7 +80,9 @@ def lower_local_sum(cluster, reduction, sregistry):
 @timed_pass()
 def lower_local_scatters(clusters, sregistry=None, **kwargs):
     """
-    Lower each LocalScatter to a contribution and an indexed increment.
+    Lower scatter annotations without changing the enclosing RHS.
+
+    The indexed increment already carries the footprint's loops and guards.
 
     For example, injecting along a guarded radius dimension::
 
@@ -116,6 +118,11 @@ def lower_local_scatter(eq, sregistry):
     if not eq.local_scatters:
         return (eq,)
 
-    scatter, = eq.local_scatters
+    # Resolve inner scatters first so each replacement is scatter-free.
+    subs = {}
+    for scatter in eq.local_scatters:
+        subs[scatter] = uxreplace(scatter.expr, subs)
+
+    rhs = uxreplace(eq.rhs, subs)
     value = Symbol(name=sregistry.make_name(), dtype=eq.dtype)
-    return eq.func(value, scatter.expr, operation=None), eq.func(rhs=value)
+    return eq.func(value, rhs, operation=None), eq.func(rhs=value)
