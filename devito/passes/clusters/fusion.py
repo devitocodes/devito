@@ -70,8 +70,9 @@ def _shares_invariant(c0, c1, d):
     if c0.is_wild or c1.is_wild:
         return False
 
+    # E.g., `u(t, x)` is indexed by `time`, through the SteppingDimension `t`
     def invariant(functions):
-        return {f for f in functions if not d._defines & set(f.dimensions)}
+        return {f for f in functions if not any(d in i._defines for i in f.dimensions)}
 
     accessed0 = set(c0.scope.writes) | set(c0.scope.reads)
     accessed1 = set(c1.scope.writes) | set(c1.scope.reads)

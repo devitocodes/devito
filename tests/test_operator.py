@@ -35,6 +35,7 @@ from devito.ir.iet import (
 from devito.ir.support import Any, Backward, Forward, ReleaseLock, WaitLock
 from devito.ir.support.symregistry import SymbolRegistry
 from devito.passes.clusters import fuse
+from devito.passes.clusters.fusion import _shares_invariant
 from devito.passes.iet.languages.C import CDataManager
 from devito.symbolics import ListInitializer, indexify, retrieve_indexed
 from devito.tools import as_fp64_decimal, flatten, powerset, timed_region
@@ -2372,6 +2373,27 @@ class TestLoopScheduling:
             clusters = fuse([c0, c1, c2], toposort='topdown')
 
         assert [c.syncs for c in clusters] == [c0.syncs, c1.syncs, c2.syncs]
+
+    def test_shares_invariant_buffered(self):
+        """
+        A buffered TimeFunction is indexed by `time`, through its SteppingDimension,
+        so it doesn't keep the Clusters accessing it together along `time`.
+        """
+        grid = Grid(shape=(4, 4))
+        time = grid.time_dim
+
+        u = TimeFunction(name='u', grid=grid)
+        f, g = [Function(name=i, grid=grid) for i in 'fg']
+
+        with timed_region('x'):
+            exprs = Operator._lower_exprs([Eq(u.forward, u + 1), Eq(f, u.forward),
+                                           Eq(g, f + u)], options={})
+            c0, c1, c2 = clusterize(exprs, sregistry=SymbolRegistry(),
+                                    options={'mpi': False, 'mapify-reduce': False})
+
+        assert not _shares_invariant(c0, c1, time)
+        # Unlike `f`, overwritten at each iteration of `time`
+        assert _shares_invariant(c1, c2, time)
 
     def test_wait_leaves_scope_untouched(self):
         """
