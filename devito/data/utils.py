@@ -14,6 +14,7 @@ __all__ = [
     'index_is_basic',
     'is_windowed',
     'loc_data_idx',
+    'owned_positions',
 ]
 
 
@@ -105,6 +106,32 @@ def index_dist_to_repl(idx, decomposition):
         return slice(idx.start - value, idx.stop - value, idx.step)
     else:
         raise ValueError(f"Cannot apply shift to type `{type(idx)}`")
+
+
+def owned_positions(idx, decomposition):
+    """
+    The positions, within the entries selected by the global slice `idx`, of
+    those owned by the calling rank. This is the part of a replicated value
+    that a rank writes when it is assigned through `idx`.
+
+    Examples
+    --------
+    The entries 1, 4, 7 and 10 are selected; the local subdomain [5, 7] owns
+    the third of them.
+
+    >>> from devito.data import Decomposition
+    >>> d = Decomposition([[0, 1, 2], [3, 4], [5, 6, 7], [8, 9, 10, 11]], 2)
+    >>> owned_positions(slice(1, None, 3), d)
+    slice(2, 3, None)
+    """
+    if decomposition.loc_empty:
+        return slice(0, 0)
+    start, stop, step = idx.indices(decomposition.size)
+    assert step > 0
+    nselected = len(range(start, stop, step))
+    first = max(0, -(-(decomposition.loc_abs_min - start) // step))
+    last = min(nselected - 1, (decomposition.loc_abs_max - start) // step)
+    return slice(first, max(first, last + 1))
 
 
 def convert_index(idx, decomposition, mode='glb_to_loc'):
