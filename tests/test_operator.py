@@ -2095,6 +2095,46 @@ class TestLoopScheduling:
         assert np.allclose(u1.data, r1)
         assert np.allclose(u2.data, r2)
 
+    def test_no_time_fission_backward_recurrence(self):
+        """
+        Update `u[t]`, step `u.backward`, then read `u.backward`, as in an adjoint
+        with a source injection before the stencil and a gradient update after
+        it. Computed as if `time` ran Forward, the dependences are both flow and
+        anti; the time loop cannot be split (sub-iterators), and the only Cluster
+        with carried self-dependences, `u[t-1] = f(u[t], u[t+1])`, requires
+        Backward. Hence a single, backward time loop is expected (issue #2780).
+        """
+        nt = 8
+        grid = Grid((4, 4))
+        time = grid.time_dim
+
+        u = TimeFunction(name='u', grid=grid, time_order=2)
+        f = Function(name='f', grid=grid)
+
+        eqns = [Eq(u, u + 1.0),
+                Eq(u.backward, 2*u - u.forward),
+                Inc(f, u.backward)]
+
+        op = Operator(eqns, opt=('noop', {'openmp': False}))
+        trees = retrieve_iteration_tree(op)
+        assert len({i[0] for i in trees}) == 1
+        assert trees[0][0].dim is time
+        assert trees[0][0].direction is Backward
+
+        op.apply(time_m=1, time_M=nt)
+
+        # Reference: the same equations, in order, one time step at a time
+        r = np.zeros((3, 4, 4), dtype=grid.dtype)
+        rf = np.zeros((4, 4), dtype=grid.dtype)
+        for t in range(nt, 0, -1):
+            tm1, t0, tp1 = (t - 1) % 3, t % 3, (t + 1) % 3
+            r[t0] += 1.0
+            r[tm1] = 2*r[t0] - r[tp1]
+            rf += r[tm1]
+
+        assert np.allclose(u.data, r)
+        assert np.allclose(f.data, rf)
+
     def test_no_time_fission_splitting_temporaries(self):
         """
         The time loop must not be split between a sparse function's position
