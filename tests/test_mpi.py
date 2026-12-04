@@ -1781,10 +1781,16 @@ class TestCodeGeneration:
             assert np.allclose(f.data_ro_domain[5:], [8., 8., 8., 6., 5.], rtol=R)
             assert np.allclose(g.data_ro_domain[0, 5:], [16., 16., 14., 13., 6.], rtol=R)
 
-    @pytest.mark.parallel(mode=1)
-    def test_avoid_merging_if_diff_functions(self, mode):
-        grid = Grid(shape=(4, 4, 4))
-        x, y, z = grid.dimensions
+    @pytest.mark.parallel(mode=[(1, 'basic'), (1, 'diag2'), (1, 'overlap'),
+                                (1, 'full'), (2, 'basic'), (2, 'overlap'),
+                                (2, 'overlap2'), (2, 'full'), (4, 'diag2'),
+                                (4, 'overlap')])
+    def test_merging_diff_functions(self, mode):
+        """
+        Halo exchanges of different Functions are merged, and so bundled, unless
+        kept apart to overlap with the computation requiring each.
+        """
+        grid = Grid(shape=(8, 8, 8))
 
         u = TimeFunction(name="u", grid=grid, space_order=2)
         U = TimeFunction(name="U", grid=grid, space_order=2)
@@ -1795,10 +1801,95 @@ class TestCodeGeneration:
         eqns += src.inject(field=u.forward, expr=src)
         eqns += [Eq(U.forward, U.dx + u.forward)]
 
-        op = Operator(eqns)
-        _ = op.cfunction
+        def run(opt):
+            # Rank-dependent data, so that stale halos are detected
+            for f, m in ((u, 7), (U, 5)):
+                f.data[:] = (np.arange(np.prod(f.shape_global)) % m + 1).reshape(
+                    f.shape_global
+                )
+            src.data[:] = np.arange(1, 4).reshape(3, 1)
 
-        check_halo_exchanges(op, 2, 2)
+            op = Operator(eqns, opt=opt)
+            op(time_M=2)
+
+            return op, [np.array(f.data_ro_domain) for f in (u, U)]
+
+        # Without any halo exchange optimization, as reference
+        _, reference = run(('advanced', {'opt-comms': False}))
+
+        op, results = run('advanced')
+        for i, j in zip(results, reference, strict=True):
+            assert np.allclose(i, j, rtol=1e-7)
+
+        mode = configuration['mpi']
+        if 'overlap' in mode or 'full' in mode:
+            _, tloop = check_halo_exchanges(op, 2, 2)
+
+            # Each exchange precedes the computation requiring it, and only that
+            calls = FindNodes((HaloUpdateCall, ComputeCall)).visit(tloop)
+            n = [isinstance(c, ComputeCall) for c in calls].index(True)
+            assert u in calls[n-1].functions
+            assert any(U in c.functions for c in calls[n+1:]
+                       if isinstance(c, HaloUpdateCall))
+        else:
+            check_halo_exchanges(op, 1, 1)
+
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_haloupdate_subdomain_order(self, mode):
+        """
+        Ensure the halo exchanges remain correct when topofusion reorders
+        independent equations over SubDomains.
+        """
+
+        class Side(SubDomain):
+
+            def __init__(self, side, **kwargs):
+                self.side = side
+                super().__init__(**kwargs)
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: x, y: (self.side, 4)}
+
+        grid = Grid(shape=(16, 16))
+        sd0 = Side('left', name='sd0', grid=grid)
+        sd1 = Side('right', name='sd1', grid=grid)
+
+        p, q, u, v = (TimeFunction(name=i, grid=grid, space_order=2)
+                      for i in ('p', 'q', 'u', 'v'))
+
+        # `p` and `q` are written at every step, so their halo exchanges survive
+        eqns = [Eq(p.forward, p + 1), Eq(q.forward, 2*q)]
+        u0, u1 = (Eq(u.forward, u + p.dx, subdomain=sd) for sd in (sd0, sd1))
+        v0, v1 = (Eq(v.forward, v + q.dx, subdomain=sd) for sd in (sd0, sd1))
+
+        def run(eqns, opt):
+            for f in (p, q, u, v):
+                f.data[:] = 0
+            ramp = np.arange(grid.shape[0], dtype=grid.dtype)
+            p.data[0] = ramp[:, None]**2
+            q.data[0] = 1 + ramp[:, None]
+
+            op = Operator(eqns, opt=opt)
+            op(time_M=3)
+
+            return op, [np.array(f.data) for f in (p, q, u, v)]
+
+        # Without topofusion, as reference
+        _, reference = run(eqns + [u0, v0, u1, v1], 'noop')
+
+        R = 1e-07
+        ops = []
+        for order in ([u0, v0, u1, v1], [u0, u1, v0, v1]):
+            op, results = run(eqns + order, 'advanced')
+            for i, j in zip(results, reference, strict=True):
+                assert np.allclose(i, j, rtol=R)
+            ops.append(op)
+
+        op0, op1 = ops
+        assert len(retrieve_iteration_tree(op0)) == len(retrieve_iteration_tree(op1))
+        assert len(FindNodes(HaloUpdateCall).visit(op0)) == \
+            len(FindNodes(HaloUpdateCall).visit(op1))
 
     @pytest.mark.parallel(mode=1)
     def test_merge_haloupdate_if_diff_locindices(self, mode):

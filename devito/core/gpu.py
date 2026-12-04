@@ -219,7 +219,7 @@ class DeviceAdvOperator(DeviceOperatorMixin, CoreOperator):
         sregistry = kwargs['sregistry']
 
         # Toposort+Fusion (the former to expose more fusion opportunities)
-        clusters = fuse(clusters, toposort=True, options=options)
+        clusters = fuse(clusters, toposort='topdown', options=options)
 
         # Fission to increase parallelism
         clusters = fission(clusters)
@@ -321,7 +321,7 @@ class DeviceCustomOperator(DeviceOperatorMixin, CustomOperator):
             'cire-sops': lambda i: cire(i, 'sops', sregistry, options, platform),
             'cse': lambda i: cse(i, sregistry, options),
             'opt-pows': optimize_pows,
-            'topofuse': lambda i: fuse(i, toposort=True, options=options)
+            'topofuse': lambda i: fuse(i, toposort='topdown', options=options)
         }
 
     @classmethod

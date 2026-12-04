@@ -4,8 +4,8 @@ from itertools import combinations
 from sympy import S
 
 from devito.ir.iet import (
-    Call, Expression, FindNodes, FindWithin, HaloSpot, Iteration, MapHaloSpots, MapNodes,
-    Transformer, retrieve_iteration_tree
+    Call, Conditional, Expression, FindNodes, FindWithin, HaloSpot, Iteration,
+    MapHaloSpots, MapNodes, Transformer, retrieve_iteration_tree
 )
 from devito.ir.support import PARALLEL, Scope
 from devito.mpi.reduction_scheme import DistReduce
@@ -24,8 +24,15 @@ def optimize_halospots(iet, **kwargs):
     Optimize the HaloSpots in ``iet``. HaloSpots may be dropped, hoisted,
     merged and moved around in order to improve the halo exchange performance.
     """
+    # Separate HaloSpots per consumer only pay off with computation-communication
+    # overlap; otherwise, fewer HaloSpots mean fewer (bundled) messages
+    mode = str(kwargs['options']['mpi'])
+    overlap = 'overlap' in mode or 'full' in mode
+
     iet = _drop_reduction_halospots(iet)
     iet = _hoist_redundant_from_conditionals(iet)
+    if overlap:
+        iet = _sink_halospots(iet)
     iet = _merge_halospots(iet)
     iet = _hoist_invariant(iet)
     iet = _drop_if_unwritten(iet, **kwargs)
@@ -113,6 +120,80 @@ def _hoist_redundant_from_conditionals(iet):
 
                 mapper.drop(hs0, f)
                 mapper.add(condition, hsf0)
+
+    iet = mapper.apply(iet)
+
+    return iet
+
+
+def _sink_halospots(iet):
+    """
+    Sink the halo exchanges of the Functions a HaloSpot does not access down to
+    the first subsequent loop nest reading them, unless written or guarded before.
+    HaloSpots of different Functions may have been merged upon lowering, while
+    each should rather overlap with the computation requiring it. Only applied in
+    MPI modes featuring such overlap.
+
+    Examples
+    --------
+    for time                          for time
+      haloupd u[t0], v[t0]              haloupd u[t0]
+      W u[t1] - R u[t0]        --->     W u[t1] - R u[t0]
+                                        haloupd v[t0]
+      W v[t1] - R v[t0], u[t1]          W v[t1] - R v[t0], u[t1]
+    """
+    def accesses(node):
+        exprs = FindNodes(Expression).visit(node)
+        return set().union(*[e.reads for e in exprs]), {e.write for e in exprs}
+
+    def destination(functions, nests, guarded):
+        # The first of `nests` reading `functions`, unless written or guarded before.
+        # Lowering normally ensures neither, but dependence analysis may miss writes
+        # (e.g., through different iteration Dimensions)
+        for i in nests:
+            if i in guarded:
+                return None
+            reads, writes = accesses(i)
+            if functions & reads:
+                return i
+            if functions & writes:
+                return None
+        return None
+
+    mapper = HaloSpotMapper()
+    nodes = MapNodes(Iteration, (HaloSpot, Iteration, Expression), 'immediate')
+    for it, v in nodes.visit(iet).items():
+        if it is None:
+            continue
+
+        # Nothing within a Conditional moves, as it may not execute
+        guarded = set().union(*[FindNodes((HaloSpot, Iteration, Expression)).visit(i)
+                                for i in FindNodes(Conditional).visit(it)])
+
+        # The loop nests (or HaloSpots wrapping them) within `it`, in order
+        nests, nested = [], set()
+        for i in v:
+            if i not in nested:
+                nests.append(i)
+                nested.update(FindNodes((Iteration, Expression)).visit(i))
+
+        for n, hs in enumerate(nests):
+            if not isinstance(hs, HaloSpot) or hs in guarded:
+                continue
+
+            # The Functions exchanged by `hs` but not accessed in the nest it wraps
+            reads, writes = accesses(hs)
+            candidates = [f for f, hse in hs.fmapper.items()
+                          if not {f, hse.bundle} & (reads | writes)]
+
+            # Safe regardless of what `hs` accesses: each exchange stays under `it`,
+            # ahead of its first reader and never past a write or into a Conditional
+            for f in candidates:
+                # Move the exchange of `f` down to the first nest reading it
+                i = destination({f, hs.fmapper[f].bundle}, nests[n+1:], guarded)
+                if i is not None:
+                    mapper.drop(hs, f)
+                    mapper.add(i, hs.halo_scheme.project(f))
 
     iet = mapper.apply(iet)
 

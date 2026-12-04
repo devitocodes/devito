@@ -417,6 +417,145 @@ class TestSubDomainScheduling:
         for v, v_ref in states:
             np.testing.assert_allclose(v.data, v_ref.data)
 
+    @pytest.mark.parametrize('split, du, dv', [
+        ('y', 'dx', 'dx'),
+        ('y', 'dx', 'dy'),
+        ('y', 'dy', 'dx'),
+        ('x', 'dx', 'dy'),
+        ('x', 'dy', 'dx'),
+    ])
+    def test_topofuse_subdomain_order(self, split, du, dv):
+        """
+        Ensure topofusion of independent equations over SubDomains does not depend
+        on their order, e.g. is not prevented by the HaloTouches of halo reads,
+        including when HaloTouch insertion differs between the Functions.
+        """
+
+        class Side(SubDomain):
+
+            def __init__(self, side, **kwargs):
+                self.side = side
+                super().__init__(**kwargs)
+
+            def define(self, dimensions):
+                return {d: (self.side, 4) if d.name == split else d
+                        for d in dimensions}
+
+        grid = Grid(shape=(16, 16))
+        sd0 = Side('left', name='sd0', grid=grid)
+        sd1 = Side('right', name='sd1', grid=grid)
+
+        f = Function(name='f', grid=grid, space_order=2)
+        g = Function(name='g', grid=grid, space_order=2)
+        f.data[:] = np.arange(f.data.size, dtype=grid.dtype).reshape(f.data.shape)
+        g.data[:] = np.sin(f.data)
+
+        u = TimeFunction(name='u', grid=grid)
+        v = TimeFunction(name='v', grid=grid)
+        u0, u1 = (Eq(u.forward, getattr(f, du), subdomain=sd) for sd in (sd0, sd1))
+        v0, v1 = (Eq(v.forward, getattr(g, dv), subdomain=sd) for sd in (sd0, sd1))
+
+        results = []
+        for eqns in ([u0, v0, u1, v1], [u0, u1, v0, v1]):
+            op = Operator(eqns, opt=('topofuse', {'openmp': False}))
+
+            # `u0, v0` and `u1, v1` fuse, whatever the order
+            assert len(retrieve_iteration_tree(op)) == 2
+
+            u.data[:] = 0
+            v.data[:] = 0
+            op(time_M=1)
+            results.append((u.data.copy(), v.data.copy()))
+
+        for i, j in zip(*results, strict=True):
+            np.testing.assert_allclose(i, j)
+
+    def test_topofuse_dependent_order(self):
+        """
+        Ensure topofusion of independent equations over a SubDomain does not depend
+        on their order when one of them is grouped with a dependent equation, e.g.
+        across the HaloTouch of an equation over another SubDomain.
+        """
+
+        class Side(SubDomain):
+
+            def __init__(self, side, **kwargs):
+                self.side = side
+                super().__init__(**kwargs)
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: x, y: (self.side, 4)}
+
+        grid = Grid(shape=(16, 16))
+        sd0 = Side('left', name='sd0', grid=grid)
+        sd1 = Side('right', name='sd1', grid=grid)
+
+        a = Function(name='a', grid=grid, space_order=2)
+        b = Function(name='b', grid=grid, space_order=2)
+        u = TimeFunction(name='u', grid=grid, space_order=2)
+        w = TimeFunction(name='w', grid=grid, space_order=2)
+        p = TimeFunction(name='p', grid=grid, space_order=2)
+        p.data[:] = np.sin(np.arange(p.data.size)).reshape(p.data.shape)
+
+        ea = Eq(a, p, subdomain=sd1)
+        # Reads `a` along `y`, so cannot fuse with `ea`
+        eu = Eq(u.forward, a.dy, subdomain=sd1)
+        # The halo read of `p` gets a HaloTouch
+        ew = Eq(w.forward, p.dx, subdomain=sd0)
+        eb = Eq(b, p, subdomain=sd1)
+
+        results = []
+        for eqns in ([ea, eb, eu, ew], [ea, eu, ew, eb]):
+            op = Operator(eqns, opt=('topofuse', {'openmp': False}))
+
+            # `ea, eb` fuse, whatever the order
+            assert len(retrieve_iteration_tree(op)) == 3
+
+            for f in (a, b, u, w):
+                f.data[:] = 0
+            op(time_M=1)
+            results.append([f.data.copy() for f in (a, b, u, w)])
+
+        for i, j in zip(*results, strict=True):
+            np.testing.assert_allclose(i, j)
+
+    def test_topofuse_contracted_temp(self):
+        """
+        Topofusion after `cire-sops` keeps a contracted temporary within the loop
+        it was contracted along.
+        """
+
+        class Slab(SubDomain):
+
+            name = 'slab'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: ('left', 3), y: y}
+
+        grid = Grid(shape=(11, 11))
+        slab = Slab(grid=grid)
+
+        f = TimeFunction(name='f', grid=grid, space_order=4)
+        phi = TimeFunction(name='phi', grid=grid, space_order=4)
+        init = np.sin(np.arange(f.data[0].size)).reshape(f.data[0].shape)
+
+        # The temporary of `f.dy` is contracted within `x`, while the HaloTouch
+        # of `phi.dy` lies in between its producer and consumer
+        eqns = [Eq(phi, f.dy, subdomain=slab),
+                Eq(f.forward, f + 0.01*(phi.dy + f.dy.dy), subdomain=slab)]
+
+        results = []
+        for opt in ('noop', ('cire-sops', 'topofuse', {'openmp': False})):
+            f.data[:] = 0
+            f.data[0] = init
+            phi.data[:] = 0
+            Operator(eqns, opt=opt).apply(time_M=0)
+            results.append(np.array(f.data[1]))
+
+        np.testing.assert_allclose(*results, atol=1e-6)
+
 
 class TestMultiSubDomain:
 

@@ -25,15 +25,17 @@ from devito import (  # noqa
 from devito.arch.archinfo import Device
 from devito.exceptions import InvalidOperator
 from devito.finite_differences.differentiable import diff2sympy
-from devito.ir.clusters import Cluster
+from devito.ir.clusters import Cluster, clusterize
 from devito.ir.equations import ClusterizedEq, LoweredEq
 from devito.ir.equations.algorithms import lower_exprs
 from devito.ir.iet import (
     Callable, Conditional, Expression, FindNodes, FindSymbols, IsPerfectIteration,
     Iteration, Section, TimedList, retrieve_iteration_tree
 )
-from devito.ir.support import Any, Backward, Forward, WaitLock
+from devito.ir.support import Any, Backward, Forward, ReleaseLock, WaitLock
+from devito.ir.support.symregistry import SymbolRegistry
 from devito.passes.clusters import fuse
+from devito.passes.clusters.fusion import _shares_invariant
 from devito.passes.iet.languages.C import CDataManager
 from devito.symbolics import ListInitializer, indexify, retrieve_indexed
 from devito.tools import as_fp64_decimal, flatten, powerset, timed_region
@@ -2265,9 +2267,10 @@ class TestLoopScheduling:
 
         op = Operator(eqns, opt=('topofuse', {'openmp': False}))
 
-        assert_structure(op, ['x,y', 'x', 'x,y'])
+        assert_structure(op, ['x,y', 'x,y', 'x'])
 
-    def test_wait_halts_topofuse(self):
+    @pytest.mark.parametrize('toposort', [True, 'topdown'])
+    def test_wait_halts_topofuse(self, toposort):
         """
         No reader of a Function is scheduled ahead of a wait on it, e.g. for its
         prefetch to complete, even to fuse with a Cluster with the same guards.
@@ -2289,10 +2292,108 @@ class TestLoopScheduling:
         c2 = c2.rebuild(guards=guards)
 
         with timed_region('x'):
-            clusters = fuse([c0, c1, c2], toposort=True)
+            clusters = fuse([c0, c1, c2], toposort=toposort)
 
         readers = [c for c in clusters if f in c.scope.reads]
         assert readers[0].syncs == c1.syncs
+
+    @pytest.mark.parametrize('toposort', [True, 'topdown'])
+    def test_dtype_typed_topofuse(self, toposort):
+        """
+        Clusters of the same data type fuse across one of a different data type,
+        which would otherwise prevent their fusion.
+        """
+        grid = Grid(shape=(4, 4))
+
+        a, c = [Function(name=i, grid=grid) for i in 'ac']
+        b = Function(name='b', grid=grid, dtype=np.float64)
+
+        exprs = [LoweredEq(i) for i in lower_exprs([Eq(a, 1), Eq(b, 2), Eq(c, 3)])]
+        clusters = [Cluster(i, i.ispace) for i in exprs]
+
+        with timed_region('x'):
+            clusters = fuse(clusters, toposort=toposort)
+
+        assert len(clusters) == 2
+        assert [e.lhs.function for e in clusters[0].exprs] == [a, c]
+
+    @pytest.mark.parametrize('toposort', [True, 'topdown'])
+    def test_halotouch_typed_topofuse(self, toposort):
+        """Typed topofusion fuses Clusters across a HaloTouch heading a group."""
+        grid = Grid(shape=(4, 4))
+
+        p = TimeFunction(name='p', grid=grid, space_order=2)
+        f0, f1, f2 = [Function(name=f'f{i}', grid=grid) for i in range(3)]
+
+        # The HaloTouch of `p` heads the group of `f0`
+        with timed_region('x'):
+            exprs = Operator._lower_exprs([Eq(f0, p.dx), Eq(f1, f0), Eq(f2, p)],
+                                          options={})
+            clusters = clusterize(exprs, sregistry=SymbolRegistry(),
+                                  options={'mpi': False, 'mapify-reduce': False})
+            clusters = fuse(clusters, toposort=toposort)
+
+        assert [c.is_halo_touch for c in clusters] == [True, False, False]
+        assert [e.lhs.function for e in clusters[1].exprs] == [f0, f2]
+
+    def test_topdown_outer_sharing(self):
+        """Top-down topofusion shares an outer loop regardless of equation order."""
+        grid = Grid(shape=(4, 4, 4))
+        x, y, z = grid.dimensions
+
+        a = Function(name='a', dimensions=(x, y), shape=(4, 4))
+        b = Function(name='b', dimensions=(y,), shape=(4,))
+        c = Function(name='c', dimensions=(x, z), shape=(4, 4))
+
+        for eqns in permutations([Eq(a, 1), Eq(b, 2), Eq(c, 3)]):
+            op = Operator(eqns, opt=('topofuse', {'openmp': False}))
+
+            assert len([i for i in FindNodes(Iteration).visit(op) if i.dim is x]) == 1
+
+    def test_topdown_keeps_lock_order(self):
+        """Top-down topofusion doesn't move a lock release past another lock's wait."""
+        grid = Grid(shape=(4, 4))
+        y = grid.dimensions[1]
+
+        a, b, f = [Function(name=i, grid=grid) for i in 'abf']
+        c = Function(name='c', grid=grid, dtype=np.float64)
+        locks = [Lock(name=f'lock{i}', dimensions=CustomDimension(name=f'ld{i}',
+                                                                  symbolic_size=1))
+                 for i in range(2)]
+
+        exprs = [LoweredEq(i) for i in lower_exprs([Eq(a, f), Eq(c, 1), Eq(b, f)])]
+        c0, c1, c2 = [Cluster(i, i.ispace) for i in exprs]
+
+        # `c0` and `c2` share a type, so they would be gathered ahead of `c1`
+        c0 = c0.rebuild(syncs={y: (WaitLock(locks[0][0], f),)})
+        c1 = c1.rebuild(syncs={y: (ReleaseLock(locks[0][0], f),)})
+        c2 = c2.rebuild(syncs={y: (WaitLock(locks[1][0], f),)})
+
+        with timed_region('x'):
+            clusters = fuse([c0, c1, c2], toposort='topdown')
+
+        assert [c.syncs for c in clusters] == [c0.syncs, c1.syncs, c2.syncs]
+
+    def test_shares_invariant_buffered(self):
+        """
+        A buffered TimeFunction is indexed by `time`, through its SteppingDimension,
+        so it doesn't keep the Clusters accessing it together along `time`.
+        """
+        grid = Grid(shape=(4, 4))
+        time = grid.time_dim
+
+        u = TimeFunction(name='u', grid=grid)
+        f, g = [Function(name=i, grid=grid) for i in 'fg']
+
+        with timed_region('x'):
+            exprs = Operator._lower_exprs([Eq(u.forward, u + 1), Eq(f, u.forward),
+                                           Eq(g, f + u)], options={})
+            c0, c1, c2 = clusterize(exprs, sregistry=SymbolRegistry(),
+                                    options={'mpi': False, 'mapify-reduce': False})
+
+        assert not _shares_invariant(c0, c1, time)
+        # Unlike `f`, overwritten at each iteration of `time`
+        assert _shares_invariant(c1, c2, time)
 
     def test_wait_leaves_scope_untouched(self):
         """
@@ -2335,7 +2436,7 @@ class TestLoopScheduling:
 
         op = Operator(eqns, opt=('topofuse', {'openmp': False}))
 
-        assert_structure(op, ['x,y', 'x', 'x,y'], 'x,y,y')
+        assert_structure(op, ['x', 'x,y', 'x,y'], 'x,y,y')
 
         iterations = FindNodes(Iteration).visit(op)
         assert iterations[0].direction is Backward
