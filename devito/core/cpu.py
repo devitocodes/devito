@@ -175,7 +175,7 @@ class Cpu64AdvOperator(Cpu64OperatorMixin, CoreOperator):
         sregistry = kwargs['sregistry']
 
         # Toposort+Fusion (the former to expose more fusion opportunities)
-        clusters = fuse(clusters, toposort=True)
+        clusters = fuse(clusters, toposort='topdown')
 
         # Hoist and optimize Dimension-invariant sub-expressions
         clusters = cire(clusters, 'invariants', sregistry, options, platform)
@@ -292,7 +292,7 @@ class Cpu64CustomOperator(Cpu64OperatorMixin, CustomOperator):
             'cse': lambda i: cse(i, sregistry, options),
             'opt-pows': optimize_pows,
             'opt-hyperplanes': optimize_hyperplanes,
-            'topofuse': lambda i: fuse(i, toposort=True, options=options)
+            'topofuse': lambda i: fuse(i, toposort='topdown', options=options)
         }
 
     @classmethod

@@ -51,6 +51,10 @@ def stree_build(clusters, profiler=None, **kwargs):
                 break
 
             d = it0.dim
+            # TODO: a Cluster whose `halo_scheme` absorbed a HaloTouch doesn't reuse
+            # the previous Cluster's loop, so loop sharing depends on Cluster order,
+            # e.g. `f1 = f0; f2 = f0.dx` shares no `x` loop, while `f2 = f0.dx;
+            # f1 = f0` does. Fusion can't fix this; it needs halo-aware reuse here
             if needs_nodehalo(d, c.halo_scheme):
                 break
 

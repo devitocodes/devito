@@ -1,11 +1,12 @@
 from collections import Counter, defaultdict
 from functools import cached_property
-from itertools import groupby
+from itertools import combinations, groupby
 
 from devito.finite_differences import IndexDerivative
 from devito.ir.clusters import Cluster, ClusterGroup, Queue
 from devito.ir.support import (
-    InitArray, PrefetchUpdate, ReleaseLock, Scope, SyncArray, WaitLock, WithLock
+    InitArray, PrefetchUpdate, ReleaseLock, Scope, SyncArray, WaitLock, WithLock,
+    null_ispace
 )
 from devito.symbolics import search
 from devito.tools import (
@@ -56,6 +57,27 @@ def _fusion_hazards(scope0, scope1, prefix):
         return OUTPUT
 
     return NO_HAZARD
+
+
+def _shares_invariant(c0, c1, d):
+    """
+    True if some storage not indexed by `d` is written by either Cluster and
+    accessed by the other, False otherwise. Aliased storage (e.g., reused
+    buffers) is assumed to share one Function object.
+    """
+    # Wild Clusters (e.g., HaloTouches) never share a loop; they still end up
+    # within a unit spanning them
+    if c0.is_wild or c1.is_wild:
+        return False
+
+    def invariant(functions):
+        return {f for f in functions if not d._defines & set(f.dimensions)}
+
+    accessed0 = set(c0.scope.writes) | set(c0.scope.reads)
+    accessed1 = set(c1.scope.writes) | set(c1.scope.reads)
+
+    return bool(invariant(c0.scope.writes) & accessed1 or
+                invariant(c1.scope.writes) & accessed0)
 
 
 class Keys(CacheInstances):
@@ -148,8 +170,9 @@ class Keys(CacheInstances):
     @cached_property
     def type(self):
         # `full` is necessary, not sufficient, for fusion (see `Cluster.from_clusters`),
-        # e.g. the SubDimensions of different SubDomains compare equal there
-        clusters = flatten([self.c])
+        # e.g. the SubDimensions of different SubDomains compare equal there.
+        # HaloTouches never fuse, so they don't type a ClusterGroup
+        clusters = [c for c in flatten([self.c]) if not c.is_halo_touch] or [self.c]
         return (self.full, self.c.dtype, clusters[0].ispace.itdims,
                 clusters[-1].ispace.itdims)
 
@@ -279,7 +302,9 @@ class Fusion(Queue):
         (see `Keys.type`) at a time, in order of first appearance, each ClusterGroup
         joins the first group of its type that it may fuse with, i.e. no fence or
         anti-dependence along `prefix` lies between them, and the contracted DAG stays
-        acyclic. Groups are then emitted contiguously, in topological order.
+        acyclic. With more than one type per ClusterGroup (see `_types`), each pass
+        merges whole groups of the previous one. Groups are then emitted
+        contiguously, in topological order.
 
         Examples
         --------
@@ -294,7 +319,7 @@ class Fusion(Queue):
         pos = {cg: n for n, cg in enumerate(cgroups)}
 
         # A group is identified by its head, i.e. its first member, as within a type
-        # ClusterGroups are visited in order
+        # groups are visited in order
         head = {cg: cg for cg in cgroups}
         members = {cg: [cg] for cg in cgroups}
 
@@ -314,37 +339,42 @@ class Fusion(Queue):
                 seen.update(stack)
             return False
 
-        def fusible(g, cg):
-            # The IterationSpaces may have been constrained to prevent fusion (e.g.,
-            # of non-adjacent stencil Clusters)
-            if not all(g[0].ispace.is_compatible(c.ispace) for c in cg):
+        def fusible(g, h):
+            if not self._compatible(members[g], members[h]):
                 return False
 
             # No fence or anti-dependence along `prefix` in between
-            if any(i.scope.has_barrier for i in cgroups[pos[g]:pos[cg]+1]) or \
-               any(_fusion_hazards(i.sync_scope, cg.sync_scope, prefix) == BREAK
-                   for i in members[g]):
+            both = sorted(members[g] + members[h], key=pos.get)
+            if any(i.scope.has_barrier
+                   for i in cgroups[pos[both[0]]:pos[both[-1]]+1]):
+                return False
+            if any(_fusion_hazards(i.sync_scope, j.sync_scope, prefix) == BREAK
+                   for i, j in combinations(both, 2)
+                   if (i in members[g]) != (j in members[g])):
                 return False
 
-            # A direct edge only fixes the order of `g` and `cg`, an indirect path
+            # A direct edge only fixes the order of `g` and `h`, an indirect path
             # would make the contracted DAG cyclic
-            return not (indirect(g, cg) or indirect(cg, g))
+            return not (indirect(g, h) or indirect(h, g))
 
-        # Wild ClusterGroups (e.g., HaloTouches) never fuse, so they get no type
-        types = defaultdict(list)
-        for cg in cgroups:
-            if not cg.is_wild:
-                types[self._key(cg).type].append(cg)
+        # One pass per type, finest first, each merging the groups of the previous
+        for key in self._types():
+            # Wild ClusterGroups (e.g., HaloTouches) never fuse, so they get no type
+            types = defaultdict(list)
+            for g in list(members):
+                if not g.is_wild:
+                    types[key(g)].append(g)
 
-        for nodes in types.values():
-            groups = []
-            for cg in nodes:
-                g = next((g for g in groups if fusible(g, cg)), None)
-                if g is None:
-                    groups.append(cg)
-                else:
-                    head[cg] = g
-                    members[g].extend(members.pop(cg))
+            for nodes in types.values():
+                groups = []
+                for h in nodes:
+                    g = next((g for g in groups if fusible(g, h)), None)
+                    if g is None:
+                        groups.append(h)
+                    else:
+                        for cg in members[h]:
+                            head[cg] = g
+                        members[g].extend(members.pop(h))
 
         # Ready wild groups go first, as they would otherwise split the loops shared
         # by the groups around them; then, stability
@@ -355,7 +385,20 @@ class Fusion(Queue):
 
         quotient = DAG(nodes=list(members),
                        edges=[(g, h) for g in members for h in successors(g)])
-        return flatten(members[g] for g in quotient.topological_sort(choose_element))
+        return flatten(sorted(members[g], key=pos.get)
+                       for g in quotient.topological_sort(choose_element))
+
+    def _types(self):
+        # The typing passes of `_typed_fusion`
+        return (lambda cg: self._key(cg).type,)
+
+    def _compatible(self, g, h):
+        # The IterationSpaces may have been constrained to prevent fusion (e.g.,
+        # of non-adjacent stencil Clusters); HaloTouches never fuse, so they don't
+        # constrain it
+        return all(c0.ispace.is_compatible(c1.ispace)
+                   for c0 in flatten(g) if not c0.is_halo_touch
+                   for c1 in flatten(h) if not c1.is_halo_touch)
 
     def _build_dag(self, cgroups, prefix, outputs=True):
         """
@@ -397,6 +440,92 @@ class Fusion(Queue):
         return dag
 
 
+class Reorder(Fusion):
+
+    """
+    Reorder Clusters, outermost level first, such that those that may share a
+    loop are contiguous before the next level is divided. Each level sees single
+    Clusters rather than the groups fixed at inner levels, which `Fusion` with
+    `toposort=True` reorders as indivisible units.
+    """
+
+    def __init__(self, options=None):
+        super().__init__(True, options)
+
+    def process(self, clusters):
+        # `_process_fatd` applies `callback` from depth 1, i.e. not at the root
+        return self._process_fatd(self.callback(clusters, null_ispace), 1)
+
+    def callback(self, clusters, prefix):
+        # Each unit may share the loop one level down
+        depth = len(prefix) + 1
+        cgroups = [ClusterGroup(u, u[0].ispace[:depth])
+                   for u in self._units(clusters, depth)]
+        if len(cgroups) <= 2:
+            return clusters
+
+        dag = self._build_dag(cgroups, prefix)
+
+        return flatten(self._typed_fusion(cgroups, dag, prefix))
+
+    def _units(self, clusters, depth):
+        """
+        Split `clusters` into indivisible units. Clusters sharing the loop one level
+        down through storage that loop doesn't index (e.g., a contracted temporary
+        `r[y]` within `x`) must keep sharing it, as `Scope` can't see that each
+        iteration overwrites what the previous iteration read. Such a pair, and all
+        Clusters in between, make one unit.
+        """
+        units = []
+        for k, g in groupby(clusters, key=lambda c: self._make_key(c, depth)):
+            g = list(g)
+
+            # The last Cluster that each Cluster must stay with
+            reach = list(range(len(g)))
+            if len(k[0]) == depth:
+                d = k[0][-1].dim
+                # ponytail: all pairs per loop, per-Function spans if runs grow
+                for i, j in combinations(range(len(g)), 2):
+                    if _shares_invariant(g[i], g[j], d):
+                        reach[i] = j
+
+            unit, stop = [], -1
+            for n, c in enumerate(g):
+                unit.append(c)
+                stop = max(stop, reach[n])
+                if n == stop:
+                    units.append(unit)
+                    unit = []
+
+        return units
+
+    def _types(self):
+        # Then, above a Cluster's innermost level, merge the groups that may
+        # share a loop, e.g. `a[x, y]` and `c[x, z]` may share `x`
+        def level(cg):
+            key = self._key(cg)
+            return key.full if len(cg.ispace) < len(cg[0].ispace) else key.type
+
+        return (*super()._types(), level)
+
+    def _compatible(self, g, h):
+        # Unless the tasks are to be fused, Clusters handing over to asynchronous
+        # tasks stay in program order, as gathering them would delay the tasks'
+        # activation, e.g. two `WaitLock` copies `b0 = u; b1 = u` would move both
+        # `ReleaseLock`s after `b1 = u`
+        locks = (WaitLock, ReleaseLock, WithLock)
+        if not self.fuse_tasks and \
+           any(isinstance(s, locks)
+               for c in flatten([g, h]) for s in flatten(c.syncs.values())):
+            return False
+
+        # Only the loops to be shared, i.e. those of the ClusterGroups
+        n0 = len(g[0].ispace)
+        n1 = len(h[0].ispace)
+        return all(c0.ispace[:n0].is_compatible(c1.ispace[:n1])
+                   for c0 in flatten(g) for c1 in flatten(h))
+
+
 @timed_pass()
 def fuse(clusters, toposort=False, options=None):
     """
@@ -409,8 +538,16 @@ def fuse(clusters, toposort=False, options=None):
     If `toposort='maximal'`, then `toposort` is performed, iteratively, multiple
     times to actually maximize Clusters fusion. Hence, this is more aggressive than
     `toposort=True`.
+
+    If `toposort='topdown'`, then the Clusters are reordered from the outermost
+    level inwards, so that each level is divided after its reordering, and then
+    fused. Unlike `toposort=True`, Clusters made adjacent at an outer level may
+    then fuse at the inner ones too.
     """
-    if toposort != 'maximal':
+    if toposort == 'topdown':
+        clusters = Reorder(options).process(clusters)
+        return Fusion(False, options).process(clusters)
+    elif toposort != 'maximal':
         return Fusion(toposort, options).process(clusters)
 
     nxt = clusters
