@@ -5,7 +5,7 @@ from contextlib import suppress
 from functools import cached_property
 from math import ceil
 from operator import attrgetter
-from tempfile import gettempdir
+from pathlib import Path
 
 import numpy as np
 import sympy
@@ -1501,7 +1501,7 @@ class ArgumentsMap(dict):
         mapper = {}
 
         # The amount of space available on the disk
-        usage = shutil.disk_usage(gettempdir())
+        usage = shutil.disk_usage(Path())
         mapper[disk_layer] = usage.free
 
         # The amount of space available on the device
