@@ -137,6 +137,40 @@ def constrain_essential_bcs(expressions, **kwargs):
             symbolic_max=Min(space_dim_max, d.symbolic_max + halo.right),
         )
 
+    # The Dimensions of a `SubDomainSet` (e.g. a `Border`) take their bounds from a
+    # Function of rank-local thicknesses, which cover owned points only. Under MPI,
+    # they are rebuilt from a copy that also covers the halo
+    functions = {}
+    for e in constrain_expressions:
+        sd = e.subdomain
+        if sd is None or not sd.is_MultiSubDomain or not sd.grid.distributor.is_parallel:
+            continue
+
+        for d in extract_dims(e):
+            if not d.is_MultiSub or d in mapper:
+                continue
+
+            if d.functions not in functions:
+                # The copy needs its own implicit Dimension, since the thicknesses
+                # are only loaded where the loop over the subdomains changes
+                idim = d.implicit_dimension._rebuild(name=sregistry.make_name(prefix='n'))
+                f = d.functions._rebuild(
+                    name=sregistry.make_name(prefix=f"{d.functions.name}_halo"),
+                    dimensions=(idim,) + d.functions.dimensions[1:],
+                    function=None, halo=None, padding=None
+                )
+                f.data[:] = halo_bounds(sd, halo_size)
+                functions[d.functions] = f
+            f = functions[d.functions]
+
+            mapper[d] = d._rebuild(
+                name=sregistry.make_name(prefix=d.name),
+                thickness=tuple(tkn._rebuild(name=sregistry.make_name(prefix=tkn.name))
+                                for tkn in d.thickness),
+                functions=f,
+                implicit_dimension=f.dimensions[0]
+            )
+
     # Apply mapper to expressions
     for e in expressions:
         if not isinstance(e, halo_types):
@@ -156,6 +190,25 @@ def constrain_essential_bcs(expressions, **kwargs):
             )
         new_exprs.append(new_e)
     return new_exprs
+
+
+def halo_bounds(subdomain, halo_size):
+    """
+    The thicknesses of each subdomain of a `SubDomainSet` on this rank, extended into
+    the halo but never past the subdomain.
+    """
+    grid = subdomain.grid
+    bounds = []
+    for i, (d, dec) in enumerate(zip(grid.dimensions, grid.distributor.decomposition,
+                                     strict=True)):
+        start = np.maximum(dec.glb_min + subdomain._global_bounds[2*i],
+                           dec.loc_abs_min - halo_size[d].left)
+        end = np.minimum(dec.glb_max - subdomain._global_bounds[2*i+1],
+                         dec.loc_abs_max + halo_size[d].right)
+        # No iterations where they don't meet, as in `MultiSubDomain._bounds_glb_to_loc`
+        bounds.append(np.where(start > end, dec.loc_abs_max, start - dec.loc_abs_min))
+        bounds.append(np.where(start > end, 1, dec.loc_abs_max - end))
+    return np.stack([np.broadcast_to(b, subdomain.n_domains) for b in bounds], axis=1)
 
 
 def extract_dims(expr):
