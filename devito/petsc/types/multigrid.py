@@ -114,12 +114,10 @@ class CoarseThickness(Thickness):
 
     def _arg_values(self, grid=None, **kwargs):
         rtkn = kwargs.get(self.name, self.value)
-        if self._distributor is not None and rtkn is not None:
-            if self.local:
-                tkn = self._distributor.glb_to_loc(self.root, rtkn - 1, self.side)
-                tkn = tkn + 1 if tkn is not None else 0
-            else:
-                tkn = self._distributor.glb_to_loc(self.root, rtkn, self.side) or 0
+        if rtkn and self._distributor is not None:
+            # Convert the last boundary index to a local count, as in `Thickness`
+            tkn = self._distributor.glb_to_loc(self.root, rtkn - 1, self.side)
+            tkn = tkn + 1 if tkn is not None else 0
         else:
             tkn = rtkn or 0
         return {self.name: tkn}

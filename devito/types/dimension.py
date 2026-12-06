@@ -584,19 +584,10 @@ class Thickness(DataSymbol):
         # So overriding the thickness to a nonzero value should not cause
         # boundaries to exist between ranks where they did not before
         rtkn = kwargs.get(self.name, self.value)
-        if grid is not None and grid.is_distributed(self.root):
-            # Get local thickness
-            if self.local:
-                # Dimension is of type `left`/`right` - compute the offset
-                # and then add 1 to get the appropriate thickness
-                if self.value is not None:
-                    tkn = grid.distributor.glb_to_loc(self.root, rtkn-1, self.side)
-                    tkn = tkn+1 if tkn is not None else 0
-                else:
-                    tkn = 0
-            else:
-                # Dimension is of type `middle`
-                tkn = grid.distributor.glb_to_loc(self.root, rtkn, self.side) or 0
+        if rtkn and grid is not None and grid.is_distributed(self.root):
+            # Convert the last boundary index to a local count
+            tkn = grid.distributor.glb_to_loc(self.root, rtkn-1, self.side)
+            tkn = tkn+1 if tkn is not None else 0
         else:
             tkn = rtkn or 0
 
