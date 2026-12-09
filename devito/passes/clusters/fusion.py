@@ -189,22 +189,16 @@ class Fusion(Queue):
         return self._group(processed, prefix)
 
     def _group(self, clusters, prefix):
+        """Form contiguous ClusterGroups for scheduling at the enclosing scope."""
         if not self.toposort or not prefix or len(clusters) == 1:
             return [ClusterGroup(clusters, prefix)]
 
-        # Split only where no dependence crosses the boundary. For example,
-        # A -> C keeps [A, B, C] together even if B is independent.
         dag = self._build_dag(clusters, prefix)
-        groups, group = [], []
-        pending = set()
-        for c in clusters:
-            group.append(c)
-            pending.discard(c)
-            pending.update(dag.downstream(c))
-            if not pending:
-                groups.append(ClusterGroup(group, prefix))
-                group = []
-        return groups
+        # Keep both ends of each dependence and all intervening Clusters together
+        dag = dag.with_irreducible_blocks(clusters)
+        mapper = dag.connected_components(enumerated=True)
+        groups = groupby(clusters, key=mapper.get)
+        return [ClusterGroup(tuple(g), prefix) for _, g in groups]
 
     def _key(self, c):
         return Keys(c, self.fuse_tasks)

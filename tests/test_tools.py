@@ -7,8 +7,9 @@ from sympy.abc import a, b, c, d, e
 
 from devito import Eq, Operator, switchenv
 from devito.tools import (
-    CacheInstances, DefaultFrozenDict, UnboundedMultiTuple, UnboundTuple, atomic_write,
-    ctypes_to_cstr, filter_ordered, memoized_meth, toposort, transitive_closure
+    DAG, CacheInstances, DefaultFrozenDict, UnboundedMultiTuple, UnboundTuple,
+    atomic_write, ctypes_to_cstr, filter_ordered, memoized_meth, toposort,
+    transitive_closure
 )
 from devito.types.basic import Symbol
 
@@ -26,6 +27,16 @@ def test_toposort(elements, expected):
         assert ordering == expected
     except ValueError:
         assert expected is None
+
+
+def test_irreducible_blocks():
+    dag = DAG(nodes=(b, a, c, d, e), edges=[(a, d), (b, c, 'inner')])
+    grouped = dag.with_irreducible_blocks((a, b, c, d, e))
+
+    assert set(grouped.edges) == {(a, d), (a, b), (b, c), (c, d)}
+    assert grouped.connected_components() == ({a, b, c, d}, {e})
+    assert grouped.get_label(b, c) == 'inner'
+    assert set(dag.edges) == {(a, d), (b, c)}
 
 
 def test_sorting():
