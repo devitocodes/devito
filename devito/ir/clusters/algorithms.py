@@ -525,12 +525,12 @@ class HaloComms(Queue):
                 continue
 
             reads = {a.access for f in hs.fmapper for a in c.scope.getreads(f)}
-            # Mock WARs keep the HaloTouch before its consumer's writes.
             writes = {a.access for a in c.scope.accesses if a.is_write} - reads
 
             # Keep each set of points in deterministic order for symbolic searches.
             touch = HaloTouch(sympy.Tuple(*sorted(reads, key=str)),
-                              sympy.Tuple(*sorted(writes, key=str)), halo_scheme=hs)
+                              sympy.Tuple(*sorted(writes, key=str)),
+                              halo_scheme=hs, consumer_ispace=c.ispace)
             expr = Eq(self.B, touch)
 
             key0 = lambda i: i in prefix[:-1] or i in hs.loc_indices  # noqa: B023

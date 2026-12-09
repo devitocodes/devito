@@ -6,13 +6,14 @@ from operator import attrgetter
 
 import sympy
 from sympy import Max, Min
+from sympy.core.function import Application
 
 from devito.data import CENTER, CORE, LEFT, OWNED, RIGHT
 from devito.ir.support import Forward, Scope
 from devito.symbolics import IntDiv, retrieve_accesses
 from devito.symbolics.manipulation import _uxreplace_registry
 from devito.tools import (
-    EnrichedTuple, Reconstructable, Tag, as_tuple, filter_ordered, filter_sorted, flatten,
+    EnrichedTuple, Pickable, Tag, as_tuple, filter_ordered, filter_sorted, flatten,
     frozendict, is_integer
 )
 
@@ -737,20 +738,24 @@ def process_loc_indices(raw_loc_indices, directions):
     return loc_indices, loc_dirs
 
 
-class HaloTouch(sympy.Function, Reconstructable):
+class HaloTouch(sympy.Function, Pickable):
 
     """
     A SymPy object representing halo accesses through a HaloScheme.
 
-    The first tuple contains reads of the fields being exchanged. The second
-    contains the consumer's output accesses used to order the exchange.
+    The first tuple holds exchange inputs and the second holds consumer writes
+    that order the exchange. For `v.forward = v + p.dx` on a left slab, a
+    marker for `v[t1, xl, y]` keeps the slab's bounds even when the exchange
+    is scheduled in the time loop.
     """
 
     __rargs__ = ('*args',)
-    __rkwargs__ = ('halo_scheme',)
+    __rkwargs__ = ('halo_scheme', 'consumer_ispace')
 
-    def __new__(cls, *args, halo_scheme=None, **kwargs):
-        obj = super().__new__(cls, *args)
+    def __new__(cls, *args, halo_scheme=None, consumer_ispace=None, **kwargs):
+        # Identical points can belong to consumers with different bounds
+        obj = Application.__new__.__wrapped__(cls, *args)
+        obj.consumer_ispace = consumer_ispace
         obj.halo_scheme = halo_scheme
         return obj
 
@@ -763,27 +768,25 @@ class HaloTouch(sympy.Function, Reconstructable):
         return str(self)
 
     def __hash__(self):
-        return hash((self.halo_scheme, *super()._hashable_content()))
+        return hash((self.halo_scheme, self.consumer_ispace, *self.args))
 
     def __eq__(self, other):
         return (isinstance(other, HaloTouch) and
                 self.args == other.args and
-                self.halo_scheme == other.halo_scheme)
+                self.halo_scheme == other.halo_scheme and
+                self.consumer_ispace == other.consumer_ispace)
 
-    func = Reconstructable._rebuild
+    func = Pickable._rebuild
+    __reduce_ex__ = Pickable.__reduce_ex__
 
     @cached_property
-    def reads_for_anti(self):
-        """
-        The consumer outputs recorded only to order this exchange before them.
-
-        For `v.forward = v + p.dx`, the exchange reads `p`. Recording
-        `v.forward` also keeps it ahead of the consumer's write to `v.forward`.
-        An earlier write to `v.forward` need not precede this exchange.
-        A point used to index a halo read is itself a real read.
-        """
+    def read_ispaces(self):
+        """The bounds of output markers. Actual exchange inputs use the halo scope."""
+        if self.consumer_ispace is None:
+            return {}
         reads, writes = self.args
-        return frozenset(writes).difference(retrieve_accesses(reads, deep=True))
+        outputs = frozenset(writes).difference(retrieve_accesses(reads, deep=True))
+        return dict.fromkeys(outputs, self.consumer_ispace)
 
     @property
     def fmapper(self):

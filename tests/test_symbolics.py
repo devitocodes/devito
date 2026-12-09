@@ -13,7 +13,7 @@ from devito import (  # noqa
     cos, norm, sin, solve, switchconfig
 )
 from devito.finite_differences.differentiable import Mul, SafeInv, Weights
-from devito.ir import Expression, FindNodes, ccode
+from devito.ir import Expression, FindNodes, Interval, IterationSpace, ccode
 from devito.ir.support.guards import GuardExpr, pairwise_or, simplify_and
 from devito.mpi.halo_scheme import HaloTouch
 from devito.passes.iet.languages.C import CPrinter
@@ -867,6 +867,14 @@ def test_halo_touch():
     assert ht0 == ht0._rebuild()
     assert hash(ht0) == hash(ht0._rebuild())
 
+    # Equal points can have different bounds
+    space = IterationSpace([Interval(x), Interval(y)])
+    ht3 = HaloTouch(sympy.Tuple(f[x, y]), sympy.Tuple(g[x, y]), consumer_ispace=space)
+    assert ht3 != ht3._rebuild(consumer_ispace=space[:1])
+    assert ht3.read_ispaces == {g[x, y]: space}
+    restored, bounds = pickle.loads(pickle.dumps((ht3, space)))
+    assert restored.consumer_ispace == bounds
+
 
 def test_guard_expr_Le():
     grid = Grid(shape=(3, 3, 3))
@@ -1305,6 +1313,14 @@ class TestUxreplace:
         ht1 = uxreplace(ht0, {f.indexed: g.indexed})
 
         assert ht1.args == (g[x, y],)
+
+        # A substitution can turn an output marker into an index of a real halo read
+        space = IterationSpace([Interval(x), Interval(y)])
+        ht2 = HaloTouch(sympy.Tuple(f[g[x, y], y]), sympy.Tuple(f[x, y]),
+                        consumer_ispace=space)
+        assert ht2.read_ispaces == {f[x, y]: space}
+        ht3 = uxreplace(ht2, {f[x, y]: g[x, y]})
+        assert not ht3.read_ispaces
 
     @pytest.mark.parametrize('op', [UnevalAdd, UnevalMul])
     def test_lowered_arithmetic_order(self, op):

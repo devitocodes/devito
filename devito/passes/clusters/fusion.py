@@ -45,11 +45,8 @@ def _fusion_hazards(scope0, scope1, prefix):
         if not (i.cause & prefix):
             return EDGE
 
-    if any(scope.d_output_gen()):
-        # Overlapping regions may store the same value at every shared point.
-        store = scope0.pointwise_assignment(prefix)
-        if store is None or store != scope1.pointwise_assignment(prefix):
-            return EDGE
+    for _ in scope.d_output_gen():
+        return EDGE
 
     return NO_HAZARD
 
