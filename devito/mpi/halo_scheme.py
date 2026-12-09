@@ -9,7 +9,7 @@ from sympy import Max, Min
 
 from devito.data import CENTER, CORE, LEFT, OWNED, RIGHT
 from devito.ir.support import Forward, Scope
-from devito.symbolics import IntDiv
+from devito.symbolics import IntDiv, retrieve_accesses
 from devito.symbolics.manipulation import _uxreplace_registry
 from devito.tools import (
     EnrichedTuple, Reconstructable, Tag, as_tuple, filter_ordered, filter_sorted, flatten,
@@ -741,6 +741,9 @@ class HaloTouch(sympy.Function, Reconstructable):
 
     """
     A SymPy object representing halo accesses through a HaloScheme.
+
+    The first tuple contains reads of the fields being exchanged. The second
+    contains the consumer's output accesses used to order the exchange.
     """
 
     __rargs__ = ('*args',)
@@ -768,6 +771,19 @@ class HaloTouch(sympy.Function, Reconstructable):
                 self.halo_scheme == other.halo_scheme)
 
     func = Reconstructable._rebuild
+
+    @cached_property
+    def reads_for_anti(self):
+        """
+        The consumer outputs recorded only to order this exchange before them.
+
+        For `v.forward = v + p.dx`, the exchange reads `p`. Recording
+        `v.forward` also keeps it ahead of the consumer's write to `v.forward`.
+        An earlier write to `v.forward` need not precede this exchange.
+        A point used to index a halo read is itself a real read.
+        """
+        reads, writes = self.args
+        return frozenset(writes).difference(retrieve_accesses(reads, deep=True))
 
     @property
     def fmapper(self):

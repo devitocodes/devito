@@ -32,7 +32,7 @@ class AccessMode:
     A descriptor for access modes (read, write, ...).
     """
 
-    _modes = ('R', 'W', 'R/W', 'RR', 'WR', 'NA')
+    _modes = ('R', 'W', 'R/W', 'RR', 'WR', 'RA', 'NA')
 
     def __init__(self, is_read=False, is_write=False, mode=None):
         if mode is None:
@@ -57,7 +57,12 @@ class AccessMode:
 
     @property
     def is_read(self):
-        return self.mode in ('R', 'R/W', 'RR')
+        return self.mode in ('R', 'R/W', 'RR', 'RA')
+
+    @property
+    def is_read_for_anti(self):
+        """A mock read that orders subsequent writes to the same location."""
+        return self.mode == 'RA'
 
     @property
     def is_write(self):

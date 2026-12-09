@@ -350,6 +350,49 @@ class TestSubDomains:
 class TestSubDomainScheduling:
     """Tests scheduling across different SubDomains."""
 
+    @pytest.mark.parametrize('order', [(0, 1, 2, 3, 4, 5), (3, 4, 5, 0, 1, 2),
+                                       (0, 3, 1, 4, 2, 5), (0, 1, 2, 5, 4, 3)],
+                             ids=['v-first', 'w-first', 'region-major', 'opposite-slabs'])
+    def test_topofusion_per_region(self, order):
+        """Fuse independent field updates into one spatial loop per region."""
+        grid = Grid(shape=(16, 16), extent=(15., 15.))
+        regions = [ReducedDomain(spec, None, grid=grid)
+                   for spec in [('middle', 4, 4), ('left', 4), ('right', 4)]]
+        v, w = [TimeFunction(name=i, grid=grid, space_order=2) for i in 'vw']
+        p = Function(name='p', grid=grid, space_order=2)
+        eqs = [Eq(f.forward, f + deriv, subdomain=r)
+               for f, deriv in ((v, p.dx), (w, p.dy)) for r in regions]
+        op = Operator([eqs[i] for i in order], name='region_fusion',
+                      opt=('advanced', {'openmp': False}))
+
+        trees = retrieve_iteration_tree(op)
+        assert len(trees) == len(regions)
+        for tree in trees:
+            assert {v, w} <= {e.write for e in FindNodes(Expression).visit(tree.inner)}
+
+        x, y = np.indices(p.data_with_halo.shape, dtype=grid.dtype)
+        p.data_with_halo[:] = x + 2*y
+        op.apply(time_M=1)
+        assert np.all(v.data[0] == 2)
+        assert np.all(w.data[0] == 4)
+
+    def test_topofusion_overlapping_writes(self):
+        """A collapsed output index makes the last slab's value observable."""
+        grid = Grid(shape=(7, 5))
+        x, y = grid.dimensions
+        left, right = [ReducedDomain((side, 4), None, grid=grid)
+                       for side in ('left', 'right')]
+        v, w, p = [Function(name=i, grid=grid) for i in ('v', 'w', 'p')]
+        eqs = [Eq(f[0, y], p[x, y], subdomain=r)
+               for f, regions in ((v, (left, right)), (w, (right, left)))
+               for r in regions]
+        op = Operator(eqs, opt=('advanced', {'openmp': False}))
+
+        p.data[:] = np.arange(grid.shape[0])[:, None]
+        op.apply()
+        assert np.all(v.data[0] == 6)
+        assert np.all(w.data[0] == 3)
+
     def test_topofusion_preserves_fission(self):
         """
         Ensure topofusion does not merge a stencil producer and consumer after

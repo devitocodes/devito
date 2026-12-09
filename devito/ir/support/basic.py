@@ -10,7 +10,8 @@ from devito.ir.support.space import Backward, null_ispace
 from devito.ir.support.utils import AccessMode, erange, extrema
 from devito.ir.support.vector import LabeledVector, Vector
 from devito.symbolics import (
-    compare_ops, q_affine, q_comp_acc, q_constant, retrieve_indexed, search
+    compare_ops, q_affine, q_comp_acc, q_constant, q_identity, retrieve_indexed,
+    search, uxreplace
 )
 from devito.tools import (
     CacheInstances, Tag, as_mapper, as_tuple, cached_hash, filter_sorted, flatten,
@@ -988,9 +989,10 @@ class Scope(CacheInstances):
         writes = {}
 
         for f in targets:
+            # Mock reads in the second scope only order writes that follow it.
             shifted = tuple(
                 i.rebuild(timestamp=i.timestamp + offset)
-                for i in scope1.getreads(f)
+                for i in scope1.getreads(f) if not i.is_read_for_anti
             )
             accesses = scope0.getreads(f)
             if shifted:
@@ -1085,8 +1087,11 @@ class Scope(CacheInstances):
         expressions.
         """
         for i, e in enumerate(self.exprs):
+            reads_for_anti = getattr(e.rhs, 'reads_for_anti', ())
             for j in e.reads_explicit:
                 mode = 'RR' if j.function is e.lhs.function and e.is_Reduction else 'R'
+                if j in reads_for_anti:
+                    mode = 'RA'
                 yield TimedAccess(j, mode, i, e.ispace)
 
             # If a reduction, we got one implicit read
@@ -1272,6 +1277,45 @@ class Scope(CacheInstances):
     @cached_property
     def functions(self):
         return set(self.reads) | set(self.writes)
+
+    @memoized_meth
+    def pointwise_assignment(self, prefix):
+        """
+        Express a single regional assignment in parent coordinates so its value
+        can be compared at shared output addresses. Return None if the Scope
+        has other effects or the address does not identify an iteration point.
+        Matching assignments still require flow and anti-dependence checks.
+
+        For example, inside the same time iteration, the left and right slab
+        assignments `v[t1, xl] = v[t0, xl] + p[xl]` and
+        `v[t1, xr] = v[t0, xr] + p[xr]` both become
+        `v[t1, x] = v[t0, x] + p[x]`. Either writes the same value on overlap.
+        For `v[t1, 0] = p[xl]`, different iterations may store different values
+        at the same address, so the order of the slabs must be preserved.
+        """
+        if len(self.exprs) != 1 or self._reads or self._writes:
+            return None
+        e, = self.exprs
+        if not e.lhs.is_Indexed or e.is_Reduction:
+            return None
+
+        dims = set(e.ispace.itdims) - prefix
+        subs = {d: d.parent for d in dims if d.is_Sub}
+        if not subs or not e.free_symbols.isdisjoint(subs.values()):
+            return None
+        if any(d.root not in e.lhs.dimensions or
+               not q_identity(e.lhs.indices[d.root], d) for d in dims):
+            return None
+
+        # Restrict equivalence to arithmetic on data. Opaque calls may have effects.
+        def opaque(i):
+            return not (i.is_Symbol or i.is_Number or i.is_Indexed or
+                        i.is_Add or i.is_Mul or i.is_Pow)
+
+        if search(e.args, opaque, deep=True):
+            return None
+
+        return uxreplace(e.lhs, subs), uxreplace(e.rhs, subs)
 
     @memoized_meth
     def a_query(self, timestamps=None, modes=None):

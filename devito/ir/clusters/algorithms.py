@@ -524,23 +524,14 @@ class HaloComms(Queue):
                not d._defines & hs.distributed_aindices:
                 continue
 
-            points = set()
-            for f in hs.fmapper:
-                for a in c.scope.getreads(f):
-                    points.add(a.access)
+            reads = {a.access for f in hs.fmapper for a in c.scope.getreads(f)}
+            # Mock WARs keep the HaloTouch before its consumer's writes.
+            writes = {a.access for a in c.scope.accesses if a.is_write} - reads
 
-            # We also add all written symbols to ultimately create mock WARs
-            # with `c`, which will prevent the newly created HaloTouch to ever
-            # be rescheduled after `c` upon topological sorting
-            points.update(a.access for a in c.scope.accesses if a.is_write)
-
-            # Sort for determinism
-            # NOTE: not sorting might impact code generation. The order of
-            # the args is important because that's what search functions honor!
-            points = sorted(points, key=str)
-
-            # Construct the HaloTouch Cluster
-            expr = Eq(self.B, HaloTouch(*points, halo_scheme=hs))
+            # Keep each set of points in deterministic order for symbolic searches.
+            touch = HaloTouch(sympy.Tuple(*sorted(reads, key=str)),
+                              sympy.Tuple(*sorted(writes, key=str)), halo_scheme=hs)
+            expr = Eq(self.B, touch)
 
             key0 = lambda i: i in prefix[:-1] or i in hs.loc_indices  # noqa: B023
             key1 = lambda i: not i._defines & set(hs.distributed_defined)  # noqa: B023
