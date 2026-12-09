@@ -167,7 +167,7 @@ class Fusion(Queue):
         if self.toposort:
             clusters = self._toposort(cgroups, prefix)
             if self.toposort == 'nofuse':
-                return [clusters]
+                return self._group(clusters, prefix)
         else:
             clusters = ClusterGroup(cgroups)
 
@@ -186,15 +186,25 @@ class Fusion(Queue):
                     # iteration Dimensions but different (partial) orderings
                     processed.extend(maybe_fusible)
 
-        # Maximize effectiveness of topo-sorting at next stage by only
-        # grouping together Clusters characterized by data dependencies
-        if self.toposort and prefix:
-            dag = self._build_dag(processed, prefix)
-            mapper = dag.connected_components(enumerated=True)
-            groups = groupby(processed, key=mapper.get)
-            return [ClusterGroup(tuple(g), prefix) for _, g in groups]
-        else:
-            return [ClusterGroup(processed, prefix)]
+        return self._group(processed, prefix)
+
+    def _group(self, clusters, prefix):
+        if not self.toposort or not prefix or len(clusters) == 1:
+            return [ClusterGroup(clusters, prefix)]
+
+        # Split only where no dependence crosses the boundary. For example,
+        # A -> C keeps [A, B, C] together even if B is independent.
+        dag = self._build_dag(clusters, prefix)
+        groups, group = [], []
+        pending = set()
+        for c in clusters:
+            group.append(c)
+            pending.discard(c)
+            pending.update(dag.downstream(c))
+            if not pending:
+                groups.append(ClusterGroup(group, prefix))
+                group = []
+        return groups
 
     def _key(self, c):
         return Keys(c, self.fuse_tasks)
@@ -256,8 +266,14 @@ class Fusion(Queue):
         dag = self._build_dag(cgroups, prefix)
 
         def choose_element(queue, scheduled):
-            if not scheduled or len(queue) == 1:
+            if len(queue) == 1:
                 return queue.pop()
+
+            if not scheduled:
+                # Prefer a ready HaloTouch, preserving input order on ties
+                first = max(reversed(queue), key=lambda cg: cg.is_halo_touch)
+                queue.remove(first)
+                return first
 
             k = self._key(scheduled[-1])
             m = {i: self._key(i) for i in queue}

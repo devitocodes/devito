@@ -2206,6 +2206,29 @@ class TestLoopScheduling:
         op2 = Operator(eqns2, opt=('advanced', {'openmp': True}))
         assert_structure(op2, ['t,x,y,z', 't', 't,z'], 't,x,y,z,z')
 
+    @pytest.mark.parametrize('order', [(0, 1, 2), (0, 2, 1), (1, 0, 2)])
+    @pytest.mark.parametrize('stencil_on_input', [True, False])
+    def test_topofuse_halotouch(self, order, stencil_on_input):
+        grid = Grid(shape=(16, 16))
+        p = TimeFunction(name='p', grid=grid, space_order=2)
+        f0, f1, f2 = [Function(name=f'f{i}', grid=grid, space_order=2)
+                      for i in range(3)]
+
+        if stencil_on_input:
+            independent, dependent = Eq(f2, p.dx), Eq(f1, f0)
+        else:
+            independent, dependent = Eq(f1, p), Eq(f2, f0.dx)
+        eqs = (Eq(f0, p), independent, dependent)
+        op = Operator([eqs[i] for i in order])
+
+        first, second = retrieve_iteration_tree(op)
+        assert first.dimensions == [grid.time_dim, *grid.dimensions]
+        assert second.dimensions == list(grid.dimensions)
+        assert {e.write for e in FindNodes(Expression).visit(first.inner)} == \
+            {f0, independent.lhs}
+        assert [e.write for e in FindNodes(Expression).visit(second.inner)] == \
+            [dependent.lhs]
+
     def test_array_shared_w_topofuse(self):
         grid = Grid(shape=(4, 4))
         x, y = grid.dimensions
