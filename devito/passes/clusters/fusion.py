@@ -277,12 +277,13 @@ class Fusion(Queue):
             if not scheduled:
                 first = min(queue, key=tiebreak)
 
-                dims = first.ispace.itdims
-                if len(dims) > len(prefix):
-                    # Run ready statements at this prefix that feed the first loop
-                    setup = (cg for cg in queue if len(cg.ispace) == len(prefix) and
-                             any(i.ispace.itdims == dims for i in dag.graph[cg]))
-                    first = min(setup, key=tiebreak, default=first)
+                # Run s[x] before opening y for a[x,y] if b[x,y] needs s[x].
+                outer = (cg for cg in queue if cg.ispace < first.ispace)
+                for cg in sorted(outer, key=tiebreak):
+                    if any(dep.ispace.itdims == first.ispace.itdims
+                           for dep in dag.downstream(cg)):
+                        first = cg
+                        break
 
                 queue.remove(first)
 
