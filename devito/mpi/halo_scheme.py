@@ -751,16 +751,12 @@ class HaloTouch(sympy.Function, Pickable):
     __rargs__ = ('reads', 'consumer_writes')
     __rkwargs__ = ('halo_scheme', 'ispace')
 
-    def __new__(cls, reads=(), consumer_writes=(), *points, halo_scheme=None,
-                ispace=None, **kwargs):
-        # Older pickles carry flat points or two tuples and a consumer_ispace
-        if points:
-            reads, consumer_writes = (reads, consumer_writes, *points), ()
+    def __new__(cls, reads, consumer_writes=(), *, ispace, halo_scheme=None, **kwargs):
         # Keep both sets of accesses visible to symbolic searches and substitutions
-        obj = Application.__new__.__wrapped__(cls, as_tuple(reads),
-                                              as_tuple(consumer_writes))
+        obj = Application.__new__.__wrapped__(cls, tuple(reads), tuple(consumer_writes),
+                                              **kwargs)
         obj.reads, obj.consumer_writes = obj.args
-        obj.ispace = kwargs.get('consumer_ispace', ispace)
+        obj.ispace = ispace
         obj.halo_scheme = halo_scheme
         return obj
 

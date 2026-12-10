@@ -850,14 +850,15 @@ def test_vector_access():
 def test_halo_touch():
     grid = Grid(shape=(3, 3))
     x, y = grid.dimensions
+    space = IterationSpace([Interval(x), Interval(y)])
 
     f = Function(name='f', grid=grid)
     g = Function(name='g', grid=grid)
 
     # Hashing and equality
-    ht0 = HaloTouch(reads=(f[x, y], g[x, y]))
-    ht1 = HaloTouch(reads=(f[x, y], g[x, y]))
-    ht2 = HaloTouch(reads=(f[x, y], g[x + 1, y + 1]))
+    ht0 = HaloTouch(reads=(f[x, y], g[x, y]), ispace=space)
+    ht1 = HaloTouch(reads=(f[x, y], g[x, y]), ispace=space)
+    ht2 = HaloTouch(reads=(f[x, y], g[x + 1, y + 1]), ispace=space)
     assert hash(ht0) == hash(ht1)
     assert ht0 == ht1
     assert ht0 != ht2
@@ -869,7 +870,6 @@ def test_halo_touch():
     assert hash(ht0) == hash(ht0._rebuild())
 
     # Equal points can have different bounds
-    space = IterationSpace([Interval(x), Interval(y)])
     ht3 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
     assert ht3 != ht3._rebuild(ispace=space[:1])
     restored, bounds = pickle.loads(pickle.dumps((ht3, space)))
@@ -1309,7 +1309,8 @@ class TestUxreplace:
         f = Function(name='f', grid=grid)
         g = Function(name='g', grid=grid)
 
-        ht0 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],))
+        space = IterationSpace([Interval(x), Interval(y)])
+        ht0 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
         assert set(retrieve_indexed(ht0)) == {f[x, y], g[x, y]}
 
         ht1 = uxreplace(ht0, {f.indexed: g.indexed, g.indexed: f.indexed})

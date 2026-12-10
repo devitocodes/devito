@@ -1116,9 +1116,9 @@ class Scope(CacheInstances):
                 # A consumer write may also index an exchange input, e.g. p[v[x]]
                 inputs = retrieve_accesses(halo.reads, deep=True)
                 markers = set(halo.consumer_writes) - inputs
-                ispace = e.ispace if halo.ispace is None else halo.ispace
                 for j in e.reads_explicit:
-                    yield TimedAccess(j, 'R', i, ispace if j in markers else e.ispace)
+                    ispace = halo.ispace if j in markers else e.ispace
+                    yield TimedAccess(j, 'R', i, ispace)
 
     @memoized_generator
     def reads_implicit_gen(self):
