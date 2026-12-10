@@ -1,4 +1,4 @@
-from collections import Counter, defaultdict
+from collections import defaultdict
 from functools import cached_property
 from itertools import groupby
 
@@ -9,7 +9,8 @@ from devito.ir.support import (
 )
 from devito.symbolics import search
 from devito.tools import (
-    DAG, CacheInstances, as_tuple, flatten, frozendict, memoized_func, timed_pass
+    DAG, CacheInstances, as_mapper, as_tuple, flatten, frozendict, memoized_func,
+    timed_pass
 )
 
 __all__ = ['fuse']
@@ -252,32 +253,30 @@ class Fusion(Queue):
 
         # Are there any ClusterGroups that could potentially be topologically
         # reordered? If not, do not waste time
-        remaining = Counter(self._key(cg).strict for cg in cgroups)
-        if len(remaining) == 1 or max(remaining.values()) == 1:
+        groups = as_mapper(cgroups, key=lambda cg: self._key(cg).strict)
+        if len(groups) in (1, len(cgroups)):
             return ClusterGroup(cgroups, prefix)
 
+        remaining = {k: set(v) for k, v in groups.items()}
         dag = self._build_dag(cgroups, prefix)
 
         def choose_element(queue, scheduled):
             if scheduled:
                 k = self._key(scheduled[-1])
-                remaining[k.strict] -= 1
+                remaining[k.strict].remove(scheduled[-1])
             if len(queue) == 1:
                 return queue.pop()
 
             m = {i: self._key(i) for i in queue}
-            ready = Counter(k.strict for k in m.values())
 
             def tiebreak(cg):
-                # Wait for a blocked fusion partner if successors at this depth
-                # or deeper share our key. They need this group to run first, so
-                # exclude them from the count of partners worth waiting for.
-                # E.g., if `a` can fuse with `b` and `b` needs `phi`, picking `phi`
-                # first makes `a` and `b` ready together.
-                key = m[cg].strict
-                successors = [i for i in dag.graph[cg] if not i.ispace < cg.ispace]
-                wait = (ready[key] == 1 and remaining[key] > len(successors) + 1 and
-                        all(self._key(i).strict == key for i in successors))
+                # Wait if all partners are blocked and our successors at this
+                # depth or deeper are only some of them. With `a -> c` and
+                # `phi -> b -> c`, picking `phi` first lets `a` fuse with `b`.
+                partners = remaining[m[cg].strict] - {cg}
+                depth = len(cg.ispace.itdims)
+                successors = {i for i in dag.graph[cg] if len(i.ispace.itdims) >= depth}
+                wait = successors < partners and partners.isdisjoint(queue)
                 return wait, cgroups.index(cg)
 
             if not scheduled:
