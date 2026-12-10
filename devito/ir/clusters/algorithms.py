@@ -51,7 +51,7 @@ def clusterize(exprs, **kwargs):
     clusters = normalize(clusters, **kwargs)
 
     # Derive the necessary communications for distributed-memory parallelism
-    clusters = communications(clusters)
+    clusters = communications(clusters, **kwargs)
 
     return ClusterGroup(clusters)
 
@@ -479,12 +479,12 @@ class Stepper(Queue):
 
 
 @timed_pass(name='communications')
-def communications(clusters):
+def communications(clusters, **kwargs):
     """
     Enrich a sequence of Clusters by adding special Clusters representing data
     communications for distributed parallelism.
     """
-    clusters = HaloComms().process(clusters)
+    clusters = HaloComms(**kwargs).process(clusters)
     clusters = reduction_comms(clusters)
 
     check_halo_writes(clusters)
@@ -501,7 +501,8 @@ class HaloComms(Queue):
     _q_guards_in_key = True
     _q_properties_in_key = True
 
-    B = Symbol(name='⊥')
+    def __init__(self, sregistry, **kwargs):
+        self.sregistry = sregistry
 
     def process(self, clusters):
         return self._process_fatd(clusters, 1, seen=set())
@@ -531,7 +532,9 @@ class HaloComms(Queue):
             touch = HaloTouch(sympy.Tuple(*sorted(reads, key=str)),
                               sympy.Tuple(*sorted(writes, key=str)),
                               halo_scheme=hs, consumer_ispace=c.ispace)
-            expr = Eq(self.B, touch)
+            # Each exchange gets its own mock write so independent exchanges can reorder
+            mock = Symbol(name=self.sregistry.make_name(prefix='⊥'))
+            expr = Eq(mock, touch)
 
             key0 = lambda i: i in prefix[:-1] or i in hs.loc_indices  # noqa: B023
             key1 = lambda i: not i._defines & set(hs.distributed_defined)  # noqa: B023

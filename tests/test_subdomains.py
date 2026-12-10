@@ -12,8 +12,10 @@ from devito import (
 )
 from devito.exceptions import InvalidArgument
 from devito.ir import (
-    Expression, FindNodes, FindSymbols, Iteration, SymbolRegistry, retrieve_iteration_tree
+    Expression, FindNodes, FindSymbols, FindWithin, Iteration, SymbolRegistry,
+    retrieve_iteration_tree
 )
+from devito.mpi.routines import HaloUpdateCall
 from devito.tools import timed_region
 
 
@@ -382,6 +384,56 @@ class TestSubDomainScheduling:
         op.apply(time_M=1)
         assert np.all(v.data[0] == 2)
         assert np.all(w.data[0] == 4)
+
+    @pytest.fixture
+    def slab_operator(self):
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(32, 32), extent=(31., 31.))
+        slab = Region(('left', 16), None, grid=grid)
+        core = Region(('middle', 16, 4), ('middle', 4, 4), grid=grid)
+        v, w = [Function(name=i, grid=grid, space_order=4) for i in 'vw']
+        p = TimeFunction(name='p', grid=grid, space_order=4, time_order=2)
+        phi = TimeFunction(name='phi', grid=slab, space_order=4)
+        eqs = [Eq(v, p, subdomain=slab),
+               Eq(p.forward, 2*p - p.backward + v.dx, subdomain=core),
+               Eq(phi, phi + w.dy, subdomain=slab)]
+        opts = {'openmp': False, 'dist-drop-unwritten': False}
+        return Operator(eqs, opt=('advanced', opts)), v, w, p, phi
+
+    _slab_modes = [pytest.param(None, id='serial'),
+                   pytest.param(4, marks=pytest.mark.parallel, id='basic')]
+
+    @pytest.mark.parametrize('mode', _slab_modes)
+    def test_independent_slab_fusion(self, mode, slab_operator):
+        """Fuse v and phi on the slab before updating p in the core."""
+        op, v, _, p, phi = slab_operator
+        slab, core = retrieve_iteration_tree(op, mode='superset')
+        assert {e.write for e in FindNodes(Expression).visit(slab.inner)} == {v, phi}
+        assert {e.write for e in FindNodes(Expression).visit(core.inner)} == {p}
+
+    @pytest.mark.parallel(mode=4)
+    def test_independent_slab_halos(self, mode, slab_operator):
+        """Exchange w before the slab and the newly written v before the core."""
+        op, v, w, _, phi = slab_operator
+        hw, hv = FindNodes(HaloUpdateCall).visit(op)
+        assert (hw.arguments[0], hv.arguments[0]) == (w, v)
+        slab = FindWithin(Expression, hw, hv).visit(op)
+        assert {e.write for e in slab} == {v, phi}
+
+    @pytest.mark.parametrize('mode', _slab_modes)
+    def test_slab_halo_values(self, mode, slab_operator):
+        """Check both derivatives across the rank boundaries."""
+        op, _, w, p, phi = slab_operator
+        p.data[:] = 12
+        np.asarray(w.data)[:] = w.grid.distributor.glb_numb[1]
+        op.apply(time_m=1, time_M=1)
+
+        # w = y has unit slope. The step in v adds -7 and 1 to the first two core rows.
+        assert np.allclose(phi.data[1, :, 2:-2], 1)
+        assert np.allclose(p.data[2, 16:17, 4:-4], 5)
+        assert np.allclose(p.data[2, 17:18, 4:-4], 13)
 
     def test_topofusion_preserves_fission(self):
         """
