@@ -1345,7 +1345,10 @@ class TestDependenceAnalysis:
         halo = HaloTouch(reads=(p[xl],), consumer_writes=(v[xl], idx[xl]), ispace=slab)
         # The substitution makes idx[xl] a real input to the exchange
         halo = uxreplace(halo, {p[xl]: p[idx[xl]]})
-        scope = Scope([DummyEq(v[xl], 0), DummyEq(Symbol(name='exchange'), halo)])
+        exchange = DummyEq(Symbol(name='exchange'), halo)
+        reads = {i for i in exchange.reads_explicit if i.is_Indexed}
+        assert reads == {p[idx[xl]], idx[xl]}
+        scope = Scope([DummyEq(v[xl], 0), exchange])
 
         assert scope.getreads(p) == (TimedAccess(p[idx[xl]], 'R', 1, null_ispace),)
         assert scope.getreads(idx) == (TimedAccess(idx[xl], 'R', 1, null_ispace),)

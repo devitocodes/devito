@@ -1087,11 +1087,8 @@ class Scope(CacheInstances):
         AbstractFunctions and Symbols appearing in the Scope's symbolic
         expressions.
         """
-        from devito.mpi.halo_scheme import HaloTouch
-
         for i, e in enumerate(self.exprs):
-            reads = () if isinstance(e.rhs, HaloTouch) else e.reads_explicit
-            for j in reads:
+            for j in e.reads_explicit:
                 mode = 'RR' if j.function is e.lhs.function and e.is_Reduction else 'R'
                 yield TimedAccess(j, mode, i, e.ispace)
 
@@ -1106,18 +1103,23 @@ class Scope(CacheInstances):
     @memoized_generator
     def reads_halotouch_gen(self):
         """
-        Generate reads for a halo exchange. For `v.forward = p.dx` on a slab,
-        `p` uses the exchange's bounds and `v.forward` uses the slab's bounds.
+        Generate mock reads that keep a halo exchange before its consumer.
+
+        Suppose a slab loop computes `v[x] = p[x + 1]` and the slab ends at
+        a rank boundary. The last iteration needs `p[x + 1]` from the next
+        rank. `reads_explicit_gen` records the exchange's reads of `p`. Here
+        we give the exchange a mock read of `v[x]` over the slab. The scheduler
+        keeps that read before the loop's write to the same elements of `v`.
         """
         from devito.mpi.halo_scheme import HaloTouch
 
         for i, e in enumerate(self.exprs):
             if isinstance(halo := e.rhs, HaloTouch):
-                # A consumer write may also index an exchange input, e.g. p[v[x]]
-                inputs = retrieve_accesses(halo.reads, deep=True)
-                markers = set(halo.consumer_writes) - inputs
-                for j in e.reads_explicit:
-                    ispace = halo.ispace if j in markers else e.ispace
+                # An index read by the exchange, e.g. idx[x] in p[idx[x]],
+                # already has the exchange's bounds.
+                accesses = retrieve_accesses(halo.consumer_writes, deep=True)
+                for j in accesses.difference(e.reads_explicit):
+                    ispace = halo.ispace if j in halo.consumer_writes else e.ispace
                     yield TimedAccess(j, 'R', i, ispace)
 
     @memoized_generator

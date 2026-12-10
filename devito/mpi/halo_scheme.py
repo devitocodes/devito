@@ -752,10 +752,9 @@ class HaloTouch(sympy.Function, Pickable):
     __rkwargs__ = ('halo_scheme', 'ispace')
 
     def __new__(cls, reads, consumer_writes=(), *, ispace, halo_scheme=None, **kwargs):
-        # Keep both sets of accesses visible to symbolic searches and substitutions
+        # xreplace_indices walks args to shift the reads and consumer writes together.
         obj = Application.__new__.__wrapped__(cls, tuple(reads), tuple(consumer_writes),
                                               **kwargs)
-        obj.reads, obj.consumer_writes = obj.args
         obj.ispace = ispace
         obj.halo_scheme = halo_scheme
         return obj
@@ -779,6 +778,14 @@ class HaloTouch(sympy.Function, Pickable):
 
     func = Pickable._rebuild
     __reduce_ex__ = Pickable.__reduce_ex__
+
+    @property
+    def reads(self):
+        return self.args[0]
+
+    @property
+    def consumer_writes(self):
+        return self.args[1]
 
     @property
     def fmapper(self):
