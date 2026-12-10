@@ -10,7 +10,8 @@ from devito.ir.support.space import Backward, null_ispace
 from devito.ir.support.utils import AccessMode, erange, extrema
 from devito.ir.support.vector import LabeledVector, Vector
 from devito.symbolics import (
-    compare_ops, q_affine, q_comp_acc, q_constant, retrieve_indexed, search
+    compare_ops, q_affine, q_comp_acc, q_constant, retrieve_accesses, retrieve_indexed,
+    search
 )
 from devito.tools import (
     CacheInstances, Tag, as_mapper, as_tuple, cached_hash, filter_sorted, flatten,
@@ -1086,11 +1087,13 @@ class Scope(CacheInstances):
         AbstractFunctions and Symbols appearing in the Scope's symbolic
         expressions.
         """
+        from devito.mpi.halo_scheme import HaloTouch
+
         for i, e in enumerate(self.exprs):
-            ispaces = getattr(e.rhs, 'read_ispaces', {})
-            for j in e.reads_explicit:
+            reads = () if isinstance(e.rhs, HaloTouch) else e.reads_explicit
+            for j in reads:
                 mode = 'RR' if j.function is e.lhs.function and e.is_Reduction else 'R'
-                yield TimedAccess(j, mode, i, ispaces.get(j, e.ispace))
+                yield TimedAccess(j, mode, i, e.ispace)
 
             # If a reduction, we got one implicit read
             if e.is_Reduction:
@@ -1099,6 +1102,23 @@ class Scope(CacheInstances):
             # Look up ConditionalDimensions
             for j in e.reads_conditional:
                 yield TimedAccess(j, 'R', -1, e.ispace)
+
+    @memoized_generator
+    def reads_halotouch_gen(self):
+        """
+        Generate reads for a halo exchange. For `v.forward = p.dx` on a slab,
+        `p` uses the exchange's bounds and `v.forward` uses the slab's bounds.
+        """
+        from devito.mpi.halo_scheme import HaloTouch
+
+        for i, e in enumerate(self.exprs):
+            if isinstance(halo := e.rhs, HaloTouch):
+                # A consumer write may also index an exchange input, e.g. p[v[x]]
+                inputs = retrieve_accesses(halo.reads, deep=True)
+                markers = set(halo.consumer_writes) - inputs
+                ispace = e.ispace if halo.ispace is None else halo.ispace
+                for j in e.reads_explicit:
+                    yield TimedAccess(j, 'R', i, ispace if j in markers else e.ispace)
 
     @memoized_generator
     def reads_implicit_gen(self):
@@ -1152,6 +1172,7 @@ class Scope(CacheInstances):
         # AbstractFunction, and we know that by construction these can't
         # appear among the implicit reads
         return chain(self.reads_explicit_gen(),
+                     self.reads_halotouch_gen(),
                      self.reads_synchro_gen(),
                      self.reads_implicit_gen())
 

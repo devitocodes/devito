@@ -528,10 +528,9 @@ class HaloComms(Queue):
             reads = {a.access for f in hs.fmapper for a in c.scope.getreads(f)}
             writes = {a.access for a in c.scope.accesses if a.is_write} - reads
 
-            # Keep each set of points in deterministic order for symbolic searches.
-            touch = HaloTouch(sympy.Tuple(*sorted(reads, key=str)),
-                              sympy.Tuple(*sorted(writes, key=str)),
-                              halo_scheme=hs, consumer_ispace=c.ispace)
+            touch = HaloTouch(reads=sorted(reads, key=str),
+                              consumer_writes=sorted(writes, key=str),
+                              ispace=c.ispace, halo_scheme=hs)
             # Each exchange gets its own mock write so independent exchanges can reorder
             mock = Symbol(name=self.sregistry.make_name(prefix='⊥'))
             expr = Eq(mock, touch)

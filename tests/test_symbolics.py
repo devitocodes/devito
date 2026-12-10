@@ -855,9 +855,9 @@ def test_halo_touch():
     g = Function(name='g', grid=grid)
 
     # Hashing and equality
-    ht0 = HaloTouch(f[x, y], g[x, y])
-    ht1 = HaloTouch(f[x, y], g[x, y])
-    ht2 = HaloTouch(f[x, y], g[x + 1, y + 1])
+    ht0 = HaloTouch(reads=(f[x, y], g[x, y]))
+    ht1 = HaloTouch(reads=(f[x, y], g[x, y]))
+    ht2 = HaloTouch(reads=(f[x, y], g[x + 1, y + 1]))
     assert hash(ht0) == hash(ht1)
     assert ht0 == ht1
     assert ht0 != ht2
@@ -865,15 +865,15 @@ def test_halo_touch():
 
     # Reconstruction
     assert ht0 == ht0._rebuild()
+    assert ht0.compare(ht0._rebuild()) == 0
     assert hash(ht0) == hash(ht0._rebuild())
 
     # Equal points can have different bounds
     space = IterationSpace([Interval(x), Interval(y)])
-    ht3 = HaloTouch(sympy.Tuple(f[x, y]), sympy.Tuple(g[x, y]), consumer_ispace=space)
-    assert ht3 != ht3._rebuild(consumer_ispace=space[:1])
-    assert ht3.read_ispaces == {g[x, y]: space}
+    ht3 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
+    assert ht3 != ht3._rebuild(ispace=space[:1])
     restored, bounds = pickle.loads(pickle.dumps((ht3, space)))
-    assert restored.consumer_ispace == bounds
+    assert restored.ispace == bounds
 
 
 def test_guard_expr_Le():
@@ -1309,18 +1309,12 @@ class TestUxreplace:
         f = Function(name='f', grid=grid)
         g = Function(name='g', grid=grid)
 
-        ht0 = HaloTouch(f[x, y])
-        ht1 = uxreplace(ht0, {f.indexed: g.indexed})
+        ht0 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],))
+        assert set(retrieve_indexed(ht0)) == {f[x, y], g[x, y]}
 
-        assert ht1.args == (g[x, y],)
-
-        # A substitution can turn an output marker into an index of a real halo read
-        space = IterationSpace([Interval(x), Interval(y)])
-        ht2 = HaloTouch(sympy.Tuple(f[g[x, y], y]), sympy.Tuple(f[x, y]),
-                        consumer_ispace=space)
-        assert ht2.read_ispaces == {f[x, y]: space}
-        ht3 = uxreplace(ht2, {f[x, y]: g[x, y]})
-        assert not ht3.read_ispaces
+        ht1 = uxreplace(ht0, {f.indexed: g.indexed, g.indexed: f.indexed})
+        assert ht1.reads == (g[x, y],)
+        assert ht1.consumer_writes == (f[x, y],)
 
     @pytest.mark.parametrize('op', [UnevalAdd, UnevalMul])
     def test_lowered_arithmetic_order(self, op):
