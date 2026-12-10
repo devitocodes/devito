@@ -69,6 +69,32 @@ def test_guard_expr_printing(printer, cls, expected):
     assert ccode(flag, printer=printer) == f'is_writer({expected})'
 
 
+def test_powered_function_factor_order(monkeypatch):
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+    root_ids = {id(left.function): 2, id(right.function): 1}
+
+    # Force the process-local root order to oppose the field name order
+    def function_id(value):
+        object_id = id(value)
+        return root_ids.get(object_id, object_id)
+
+    monkeypatch.setattr('devito.types.basic.id', function_id, raising=False)
+
+    left_power, right_power = left**2, right**2
+    assert Mul(right_power, left_power).args == (left_power, right_power)
+
+
+def test_wrapped_field_sort_key():
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+
+    assert (2 * left).sort_key() < (2 * right).sort_key()
+    assert (left**2).sort_key() < (right**2).sort_key()
+
+
 def test_float_indices():
     """
     Test that indices only contain Integers.

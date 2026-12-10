@@ -592,6 +592,17 @@ class DifferentiableOp(Differentiable):
 
         return obj
 
+    @sympy.cacheit
+    def sort_key(self, order=None):
+        kind, args, exponent, coefficient = super().sort_key(order=order)
+        _, expression = self.as_coeff_Mul()
+        if expression.is_Pow:
+            expression, _ = expression.as_base_exp()
+        if getattr(expression, 'is_AbstractFunction', False):
+            # Carry the field name through SymPy's coefficient and power handling
+            _, args, _, _ = expression.sort_key(order=order)
+        return kind, args, exponent, coefficient
+
     @cached_property
     def dtype(self):
         # Typed operands may carry vector types or casts absent from `_functions`

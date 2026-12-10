@@ -817,7 +817,9 @@ class AbstractFunction(sympy.Function, Basic, Pickable, Evaluable):
     __hash__ = sympy.Function.__hash__
 
     def _hashable_content(self):
-        return super()._hashable_content() + (id(self.function), self.indices)
+        function = self.function
+        # Use root identity as the final comparison tie-breaker
+        return super()._hashable_content() + (function.name, self.indices, id(function))
 
     @sympy.cacheit
     def sort_key(self, order=None):
