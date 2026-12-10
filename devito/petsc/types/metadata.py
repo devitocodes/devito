@@ -768,6 +768,17 @@ class MixedResidual(Residual):
 
 class Diagonal:
     """
+    Metadata passed to `SolverExpr` to define the symbolic expressions of the
+    `GetDiagonal` callback (`MATOP_GET_DIAGONAL`), which returns the diagonal
+    of the Jacobian. In the interior, the diagonal is the coefficient of the
+    centre point of the stencil. In the rows of essential boundary conditions
+    it is the boundary row scaling.
+
+    Notes
+    -----
+    The diagonal is returned as it is, including any zero entries. PETSc's
+    Jacobi preconditioner (`PCJACOBI`) replaces zero entries with 1 by
+    default (`-pc_jacobi_fixdiagonal`), so they are not checked for here.
     """
 
     def __init__(self, target, matvecs, arrays, scdiag, is_multilevel=False):

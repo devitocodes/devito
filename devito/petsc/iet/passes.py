@@ -505,7 +505,9 @@ class BuildSolver:
             not self.is_coupled and bool(field_data.initial_guess.exprs)
         )
         self.is_multigrid = self.solver_metadata.multigrid_metadata is not None
-        self.is_diagonal = self.solver_metadata.needs_diagonal
+        # Always generate the diagonal for single field solves, so that Jacobi
+        # (and Jacobi smoothers) can be chosen at run time.
+        self.is_diagonal = not self.is_coupled or self.solver_metadata.needs_diagonal
 
         self.common_kwargs = {
             'inject_solve': self.inject_solve,

@@ -234,10 +234,10 @@ def test_multiple_petsc_solves(separate_rhs):
 
     callable_roots = [meta_call.root for meta_call in op._func_table.values()]
 
-    # One MatShellMult, FormFunction, PopulateMatContext, SetPetscOptions and
-    # ClearPetscOptions per solve, plus a FormRHS if the constant part is separate.
+    # One MatShellMult, FormFunction, GetDiagonal, PopulateMatContext, SetPetscOptions
+    # and ClearPetscOptions per solve, plus a FormRHS if the constant part is separate.
     # TODO: Some efuncs are not reused where reuse is possible — investigate.
-    assert len(callable_roots) == (12 if separate_rhs else 10)
+    assert len(callable_roots) == (14 if separate_rhs else 12)
 
 
 @skipif('petsc')
@@ -958,7 +958,9 @@ class TestCoupledLinear:
 
         # PETSc callbacks are FixedArgsCallables, so `reuse_efuncs` does not
         # merge identical ones ... can be optimised later...
-        assert len(callbacks1) == 10
+        # The uncoupled solves each also have a GetDiagonal callback; the coupled
+        # solve does not (coupled solves have no single diagonal)
+        assert len(callbacks1) == 12
         assert len(callbacks2) == 10
 
         # Check field_data type
