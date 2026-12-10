@@ -6,9 +6,9 @@ from sympy import sin, tan
 
 from conftest import assert_structure, opts_tiling
 from devito import (
-    Border, Buffer, ConditionalDimension, Constant, Derivative, Eq, Function, Grid, Lt,
-    Operator, SparseFunction, SparseTimeFunction, SubDimension, SubDomain, SubDomainSet,
-    TensorFunction, TimeFunction, VectorFunction, solve, switchconfig
+    Border, Buffer, ConditionalDimension, Constant, Derivative, Eq, Function, Grid, Inc,
+    Lt, Operator, SparseFunction, SparseTimeFunction, SubDimension, SubDomain,
+    SubDomainSet, TensorFunction, TimeFunction, VectorFunction, solve, switchconfig
 )
 from devito.exceptions import InvalidArgument
 from devito.ir import (
@@ -434,6 +434,31 @@ class TestSubDomainScheduling:
         assert np.allclose(phi.data[1, :, 2:-2], 1)
         assert np.allclose(p.data[2, 16:17, 4:-4], 5)
         assert np.allclose(p.data[2, 17:18, 4:-4], 13)
+
+    def test_slab_derivative_fusion(self):
+        """Schedule phi first so the two halo=0 increments share a loop nest."""
+        class Slab(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(41, 41), extent=(40., 40.))
+        _, y = grid.dimensions
+        slab = Slab(('left', 10), None, grid=grid)
+        a, b, u = [Function(name=i, grid=grid, space_order=4) for i in 'abu']
+        phi = Function(name='phi', grid=slab, space_order=4)
+        eqs = [Inc(a, u.dx(halo=0), subdomain=slab),
+               Eq(phi, phi + u, subdomain=slab),
+               Inc(b, (u + phi).dx(halo=0), subdomain=slab)]
+        op = Operator(eqs, opt=('advanced', {'openmp': False}))
+
+        # Only the field updates loop over y. The stencil masks depend on x alone.
+        first, second = [i for i in FindNodes(Iteration).visit(op) if i.dim is y]
+        assert phi in FindSymbols('writes').visit(first)
+        assert {a, b} <= set(FindSymbols('writes').visit(second))
+
+        u.data[:] = np.arange(grid.shape[0])[:, None]
+        op()
+        assert np.allclose(a.data[2:8], 1)
+        assert np.allclose(b.data, 2*a.data)
 
     def test_topofusion_preserves_fission(self):
         """

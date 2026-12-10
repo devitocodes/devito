@@ -252,25 +252,41 @@ class Fusion(Queue):
 
         # Are there any ClusterGroups that could potentially be topologically
         # reordered? If not, do not waste time
-        counter = Counter(self._key(cg).strict for cg in cgroups)
-        if len(counter.most_common()) == 1 or \
-           not any(v > 1 for it, v in counter.most_common()):
+        remaining = Counter(self._key(cg).strict for cg in cgroups)
+        if len(remaining) == 1 or max(remaining.values()) == 1:
             return ClusterGroup(cgroups, prefix)
 
         dag = self._build_dag(cgroups, prefix)
 
         def choose_element(queue, scheduled):
+            if scheduled:
+                k = self._key(scheduled[-1])
+                remaining[k.strict] -= 1
             if len(queue) == 1:
                 return queue.pop()
 
-            if not scheduled:
-                # Prefer a ready HaloTouch, preserving input order on ties
-                first = max(reversed(queue), key=lambda cg: cg.is_halo_touch)
-                queue.remove(first)
-                return first
-
-            k = self._key(scheduled[-1])
             m = {i: self._key(i) for i in queue}
+            ready = Counter(k.strict for k in m.values())
+
+            def tiebreak(cg):
+                # A group with no successors can wait for a blocked fusion partner
+                key = m[cg].strict
+                wait = not dag.graph[cg] and ready[key] == 1 and remaining[key] > 1
+                return wait, cgroups.index(cg)
+
+            if not scheduled:
+                first = min(queue, key=tiebreak)
+
+                dims = first.ispace.itdims
+                if len(dims) > len(prefix):
+                    # Run ready statements at this prefix that feed the first loop
+                    setup = (cg for cg in queue if len(cg.ispace) == len(prefix) and
+                             any(i.ispace.itdims == dims for i in dag.graph[cg]))
+                    first = min(setup, key=tiebreak, default=first)
+
+                queue.remove(first)
+
+                return first
 
             # First of all, ensure we preserve the integrity of the current scope
             candidates = [i for i in queue if k.last.ispace == m[i].first.ispace]
@@ -289,15 +305,14 @@ class Fusion(Queue):
             for i in range(len(k.weak), -1, -1):
                 choosable = [e for e in candidates if m[e].weak[:i] == k.weak[:i]]
                 try:
-                    # Ensure stability
-                    e = min(choosable, key=lambda i: cgroups.index(i))
+                    e = min(choosable, key=tiebreak)
                 except ValueError:
                     continue
                 queue.remove(e)
                 return e
 
             # Fallback
-            e = min(queue, key=lambda i: cgroups.index(i))
+            e = min(queue, key=tiebreak)
             queue.remove(e)
             return e
 

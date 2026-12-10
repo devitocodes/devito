@@ -969,7 +969,9 @@ class Scope(CacheInstances):
         loop-fusion hazard checks. Return None if the two Scopes cannot induce
         any cross-scope dependences.
         """
-        offset = len(scope0.exprs)
+        split = len(scope0.exprs)
+        # Reserve the first slot in scope1 for guard and bound reads at timestamp -1
+        offset = split + 1
 
         targets = (
             set(scope0.writes) & scope1.functions
@@ -982,7 +984,7 @@ class Scope(CacheInstances):
         def is_cross(source, sink):
             t0 = source.timestamp
             t1 = sink.timestamp
-            return t0 < offset <= t1 or t1 < offset <= t0
+            return t0 < split <= t1 or t1 < split <= t0
 
         reads = {}
         writes = {}

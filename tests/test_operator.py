@@ -2269,6 +2269,17 @@ class TestLoopScheduling:
 
         assert_structure(op, ['r,i', 'r'], 'r,i')
 
+    def test_topofuse_loop_setup(self):
+        """Compute s[x] before opening the y loop shared by a and b."""
+        grid = Grid(shape=(8, 8))
+        x, y = grid.dimensions
+        a, b, f = [Function(name=n, grid=grid) for n in 'abf']
+        s, c = [Function(name=n, dimensions=(x,), shape=grid.shape[:1]) for n in 'sc']
+
+        eqs = [Eq(a, f + 1), Eq(s, f[x, 0]), Eq(b, f + s), Eq(c, a[x, 0])]
+        op = Operator(eqs, opt=('advanced', {'openmp': False}))
+        assert len([i for i in FindNodes(Iteration).visit(op) if i.dim is y]) == 1
+
     def test_topofuse_preserves_nonadjacent_fission(self):
         """
         A shallower IterationSpace may separate a stencil producer and consumer
