@@ -12,7 +12,7 @@ from devito import (  # noqa
     Operator, Real, SubDimension, SubDomain, TimeDimension, TimeFunction, configuration,
     cos, norm, sin, solve, switchconfig
 )
-from devito.finite_differences.differentiable import Mul, SafeInv, Weights
+from devito.finite_differences.differentiable import Add, Mul, SafeInv, Weights
 from devito.ir import Expression, FindNodes, ccode
 from devito.ir.support.guards import GuardExpr, pairwise_or, simplify_and
 from devito.mpi.halo_scheme import HaloTouch
@@ -80,14 +80,17 @@ def test_powered_function_factor_order():
 
 
 @pytest.mark.parametrize('coefficient,power', [(2.0, 1), (1.0, 2), (2.0, 2)])
-def test_named_field_order_in_sums(coefficient, power):
+def test_equation_printing_with_tied_field_keys(coefficient, power):
     grid = Grid(shape=(10,))
-    left = Function(name='a', grid=grid)
-    right = Function(name='b', grid=grid)
-    left_sum = 1.0 + coefficient * left**power
-    right_sum = 1.0 + coefficient * right**power
+    a = Function(name='a', grid=grid)
+    b = Function(name='b', grid=grid)
+    first = 1.0 + coefficient * a**power
+    second = 1.0 + coefficient * b**power
+    positive = Mul(1.5, first, evaluate=False)
+    negative = Mul(-1.5, second, evaluate=False)
+    rhs = Add(sympy.Integer(3), positive, negative, evaluate=False)
 
-    assert left_sum.sort_key() < right_sum.sort_key()
+    assert str(Eq(a, rhs)) == f'Eq(a(x), 3 + 1.5*({first}) - 1.5*({second}))'
 
 
 def test_float_indices():
