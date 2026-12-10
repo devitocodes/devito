@@ -269,12 +269,15 @@ class Fusion(Queue):
             ready = Counter(k.strict for k in m.values())
 
             def tiebreak(cg):
-                # On a tie, prefer a ClusterGroup that can unlock others over one
-                # with no successors whose fusion partners are all blocked.
+                # Wait for a blocked fusion partner if successors at this depth
+                # or deeper share our key. They need this group to run first, so
+                # exclude them from the count of partners worth waiting for.
                 # E.g., if `a` can fuse with `b` and `b` needs `phi`, picking `phi`
                 # first makes `a` and `b` ready together.
                 key = m[cg].strict
-                wait = not dag.graph[cg] and ready[key] == 1 and remaining[key] > 1
+                successors = [i for i in dag.graph[cg] if not i.ispace < cg.ispace]
+                wait = (ready[key] == 1 and remaining[key] > len(successors) + 1 and
+                        all(self._key(i).strict == key for i in successors))
                 return wait, cgroups.index(cg)
 
             if not scheduled:

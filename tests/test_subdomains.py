@@ -435,6 +435,35 @@ class TestSubDomainScheduling:
         assert np.allclose(p.data[2, 16:17, 4:-4], 5)
         assert np.allclose(p.data[2, 17:18, 4:-4], 13)
 
+    @pytest.mark.parametrize('mode', _slab_modes)
+    def test_defer_slab_producer(self, mode):
+        """Keep w ready until it can share the slab loop with phi."""
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(32, 32), extent=(31., 31.), dtype=np.float64)
+        slab = Region(('right', 8), None, grid=grid)
+        core = Region(('middle', 8, 8), ('middle', 8, 8), grid=grid)
+        v, w = [Function(name=n, grid=grid, space_order=4) for n in ('v', 'w')]
+        p, phi = [TimeFunction(name=n, grid=grid, space_order=4) for n in ('p', 'phi')]
+        eqs = [Eq(w, p.dy, subdomain=slab),
+               Eq(v, p.dx, subdomain=core),
+               Eq(phi, phi + v.dy, subdomain=slab),
+               Eq(p.forward, w.dy + phi, subdomain=slab)]
+        op = Operator(eqs, name='defer_slab_producer',
+                      opt=('advanced', {'openmp': False}))
+
+        trees = retrieve_iteration_tree(op, mode='superset')
+        assert [{e.write for e in FindNodes(Expression).visit(t.inner)}
+                for t in trees] == [{v}, {w, phi}, {p}]
+
+        # Away from the y boundaries, w = 2*y and phi = 1, so p.forward = 3
+        y = grid.distributor.glb_numb[1]
+        np.asarray(p.data)[0] = y**2
+        np.asarray(v.data)[:] = y
+        op.apply(time_M=0)
+        assert np.allclose(p.data[1, -8:, 4:-4], 3)
+
     def test_slab_derivative_fusion(self):
         """Schedule phi first so the two halo=0 increments share a loop nest."""
         class Slab(ReducedDomain):
