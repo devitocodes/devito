@@ -269,7 +269,10 @@ class Fusion(Queue):
             ready = Counter(k.strict for k in m.values())
 
             def tiebreak(cg):
-                # A group with no successors can wait for a blocked fusion partner
+                # On a tie, prefer a ClusterGroup that can unlock others over one
+                # with no successors whose fusion partners are all blocked.
+                # E.g., if `a` can fuse with `b` and `b` needs `phi`, picking `phi`
+                # first makes `a` and `b` ready together.
                 key = m[cg].strict
                 wait = not dag.graph[cg] and ready[key] == 1 and remaining[key] > 1
                 return wait, cgroups.index(cg)
@@ -277,7 +280,9 @@ class Fusion(Queue):
             if not scheduled:
                 first = min(queue, key=tiebreak)
 
-                # Run s[x] before opening y for a[x,y] if b[x,y] needs s[x].
+                # E.g., at prefix `x`, both `a[x, y]` and `s[x]` are ready.
+                # If `b[x, y]` needs `s[x]`, run `s[x]` before opening `y`
+                # so that `a` and `b` can share the same loop.
                 outer = (cg for cg in queue if cg.ispace < first.ispace)
                 for cg in sorted(outer, key=tiebreak):
                     if any(dep.ispace.itdims == first.ispace.itdims
