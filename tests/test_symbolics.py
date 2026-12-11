@@ -69,6 +69,27 @@ def test_guard_expr_printing(printer, cls, expected):
     assert ccode(flag, printer=printer) == f'is_writer({expected})'
 
 
+def test_powered_function_factor_order():
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+
+    assert left._hashable_content()[-3:] == (left.name, left.indices, id(left.function))
+    left_power, right_power = left**2, right**2
+    assert Mul(right_power, left_power).args == (left_power, right_power)
+
+
+@pytest.mark.parametrize('coefficient,power', [(2.0, 1), (1.0, 2), (2.0, 2)])
+def test_named_field_order_in_sums(coefficient, power):
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+    left_sum = 1.0 + coefficient * left**power
+    right_sum = 1.0 + coefficient * right**power
+
+    assert left_sum.sort_key() < right_sum.sort_key()
+
+
 def test_float_indices():
     """
     Test that indices only contain Integers.
