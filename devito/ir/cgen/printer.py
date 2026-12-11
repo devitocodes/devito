@@ -16,7 +16,6 @@ from sympy.printing.precedence import PRECEDENCE_VALUES, precedence
 
 from devito import configuration
 from devito.arch.compiler import AOMPCompiler
-from devito.finite_differences.differentiable import Differentiable
 from devito.symbolics.extended_sympy import BitwiseAnd
 from devito.symbolics.inspection import has_integer_args, sympy_dtype
 from devito.symbolics.queries import q_leaf
@@ -505,18 +504,10 @@ PRECEDENCE_VALUES['IntDiv'] = 1
 PRECEDENCE_VALUES['InlineIf'] = 1
 
 
-def _print_str_add(printer, expr, order=None):
-    if order is None and printer.order is None and isinstance(expr, Differentiable):
-        _, generators = expr.as_terms()
-        if len({g.sort_key() for g in generators}) != len(generators):
-            # Devito sorts the arguments at construction, before printing.
-            order = 'none'
-    return BasePrinter._print_Add(printer, expr, order=order)
-
-
-# Reuse Devito's addition formatting in SymPy's string printer.
+# Sympy 1.11 has introduced a bug in `_print_Add`, so we enforce here
+# to always use the correct one from our printer
 if Version(sympy.__version__) >= Version("1.11"):
-    sympy.printing.str.StrPrinter._print_Add = _print_str_add
+    sympy.printing.str.StrPrinter._print_Add = BasePrinter._print_Add
 
 
 @memoized_func
