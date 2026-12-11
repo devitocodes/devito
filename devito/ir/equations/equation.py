@@ -113,9 +113,9 @@ class IREq(sympy.Eq, Pickable):
         except AttributeError:
             reads = self.rhs
 
-        terminals = set(retrieve_accesses(reads, deep=True))
+        terminals = retrieve_accesses(reads, mode='unique', deep=True)
         with suppress(AttributeError):
-            terminals.update(retrieve_accesses(self.lhs.indices))
+            terminals = terminals.union(retrieve_accesses(self.lhs.indices))
 
         return tuple(terminals)
 

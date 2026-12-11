@@ -806,7 +806,7 @@ def extract_accesses(cluster):
     """
     reads = [TimedAccess(i, 'R', -1, c.ispace) for c in as_tuple(cluster)
              for guard in c.guards.values()
-             for i in retrieve_accesses(guard, deep=True)]
+             for i in retrieve_accesses(guard, mode='unique', deep=True)]
 
     writes = [TimedAccess(s.target.indexed, 'W', 0, cluster.ispace)
               for s in flatten(cluster.syncs.values()) if isinstance(s, WaitLock)]

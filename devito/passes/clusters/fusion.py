@@ -278,9 +278,8 @@ class Fusion(Queue):
                 successors = {i for i in dag.graph[cg] if len(i.ispace.itdims) >= depth}
                 blocked = partners.difference(successors, queue)
 
-                wait = successors <= partners and any(
-                    i[-1].ispace == cg[0].ispace for i in blocked
-                )
+                has_fusible_partner = any(i[-1].ispace == cg[0].ispace for i in blocked)
+                wait = successors <= partners and has_fusible_partner
 
                 return wait, cgroups.index(cg)
 

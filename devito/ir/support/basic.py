@@ -1105,11 +1105,11 @@ class Scope(CacheInstances):
         """
         Generate mock reads that keep a halo exchange before its consumer.
 
-        Suppose a slab loop computes `v[x] = p[x + 1]` and the slab ends at
+        Suppose a loop computes `v[x] = p[x + 1]` on a subdomain ending at
         a rank boundary. The last iteration needs `p[x + 1]` from the next
-        rank. `reads_explicit_gen` records the exchange's reads of `p`. Here
-        we give the exchange a mock read of `v[x]` over the slab. The scheduler
-        keeps that read before the loop's write to the same elements of `v`.
+        rank. `reads_explicit_gen` records the exchange's reads of `p`. A mock
+        read of `v[x]` over that subdomain keeps the exchange before the loop's
+        write to the same elements of `v`.
         """
         from devito.mpi.halo_scheme import HaloTouch
 

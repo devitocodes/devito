@@ -1335,6 +1335,7 @@ class TestDependenceAnalysis:
         assert len(scope.d_all) == 9
 
     def test_halotouch_reads(self):
+        """Use exchange bounds for input reads and consumer bounds for mock reads."""
         grid = Grid(shape=(8,))
         x, = grid.dimensions
         xl = SubDimension.left('xl', x, 2)

@@ -2209,6 +2209,7 @@ class TestLoopScheduling:
     @pytest.mark.parametrize('order', [(0, 1, 2), (0, 2, 1), (1, 0, 2)])
     @pytest.mark.parametrize('stencil_on_input', [True, False])
     def test_topofuse_halotouch(self, order, stencil_on_input):
+        """Fuse both updates reading p in one time loop, ahead of the f0 consumer."""
         grid = Grid(shape=(16, 16))
         p = TimeFunction(name='p', grid=grid, space_order=2)
         f0, f1, f2 = [Function(name=f'f{i}', grid=grid, space_order=2)
