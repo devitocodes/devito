@@ -270,13 +270,18 @@ class Fusion(Queue):
             m = {i: self._key(i) for i in queue}
 
             def tiebreak(cg):
-                # Wait if all partners are blocked and our successors at this
-                # depth or deeper are only some of them. With `a -> c` and
-                # `phi -> b -> c`, picking `phi` first lets `a` fuse with `b`.
-                partners = remaining[m[cg].strict] - {cg}
+                # Wait for a blocked partner if our successors can share this
+                # loop. Compare the complete nests at the join. Two groups
+                # sharing x and y can still use different z subdomains.
+                partners = remaining[m[cg].strict]
                 depth = len(cg.ispace.itdims)
                 successors = {i for i in dag.graph[cg] if len(i.ispace.itdims) >= depth}
-                wait = successors < partners and partners.isdisjoint(queue)
+                blocked = partners.difference(successors, queue)
+
+                wait = successors <= partners and any(
+                    i[-1].ispace == cg[0].ispace for i in blocked
+                )
+
                 return wait, cgroups.index(cg)
 
             if not scheduled:

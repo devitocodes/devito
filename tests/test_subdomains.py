@@ -464,6 +464,38 @@ class TestSubDomainScheduling:
         op.apply(time_M=0)
         assert np.allclose(p.data[1, -8:, 4:-4], 3)
 
+    @pytest.mark.parametrize('so, nloops', [(4, 2), (16, 3)])
+    def test_slab_stencil_fusion(self, so, nloops):
+        """Keep the slab updates together when CIRE extracts the stencil argument."""
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(48, 48), extent=(47., 47.), dtype=np.float64)
+        slab = Region(('right', 10), None, grid=grid)
+        core = Region(('middle', 10, 10), ('middle', 10, 10), grid=grid)
+        a, v, w = [Function(name=i, grid=grid, space_order=so) for i in 'avw']
+        p, phi = [TimeFunction(name=i, grid=grid, space_order=so) for i in ('p', 'phi')]
+        eqs = [Eq(w, p, subdomain=slab),
+               Eq(v, p.dx, subdomain=core),
+               Eq(phi, (a*v).dy, subdomain=slab),
+               Eq(p.forward, 1, subdomain=slab)]
+        op = Operator(eqs, name='slab_stencil_fusion',
+                      opt=('advanced', {'openmp': False}))
+
+        trees = [t for t in retrieve_iteration_tree(op) if t[0].dim.is_Time]
+        writes = [set(FindSymbols('writes').visit(t.inner)) for t in trees]
+        assert len(writes) == nloops
+        assert writes[0] == {v}
+        assert writes[-1] == {w, phi, p}
+
+        a.data[:] = 2
+        v.data[:] = np.arange(grid.shape[1])
+        p.data[0] = 3
+        op(time_M=0)
+        assert np.all(w.data[-10:] == 3)
+        assert np.all(p.data[1, -10:] == 1)
+        assert np.allclose(phi.data[0, -10:, 8:-8], 2)
+
     def test_slab_derivative_fusion(self):
         """Schedule phi first so the two halo=0 increments share a loop nest."""
         class Slab(ReducedDomain):
@@ -555,6 +587,27 @@ class TestSubDomainScheduling:
 
         for v, v_ref in states:
             np.testing.assert_allclose(v.data, v_ref.data)
+
+    def test_tiled_temporary_scope(self):
+        """A temporary contracted over x must be consumed in the same x loop."""
+        grid = Grid(shape=(24, 24, 24), extent=(23., 23., 23.), dtype=np.float64)
+        left = ReducedDomain(None, None, ('left', 4), name='left', grid=grid)
+        core = ReducedDomain(None, None, ('middle', 4, 4), name='core', grid=grid)
+        a = Function(name='a', grid=grid, space_order=16)
+        u, v = [TimeFunction(name=i, grid=grid, space_order=16) for i in 'uv']
+
+        eqs = [Eq(u.forward, v.dx, subdomain=left),
+               Eq(u.forward, (a*v).dy, subdomain=core)]
+        opt = ('topofuse', 'blocking', 'cire-sops', 'topofuse', 'openmp',
+               {'min-storage': True, 'openmp': True})
+        op = Operator(eqs, name='tiled_temporary_scope', opt=opt)
+        assert any(i.is_Array and i.ndim == 2 for i in FindSymbols('writes').visit(op))
+
+        # The derivative of (x + 1)*y on each interior plane is x + 1.
+        a.data[:] = np.arange(grid.shape[0])[:, None, None] + 1
+        v.data[0] = np.arange(grid.shape[1])[:, None]
+        op(time_M=0)
+        assert np.allclose(u.data[1, :, 8:-8, 4:-4], a.data[:, 8:-8, 4:-4])
 
 
 class TestMultiSubDomain:
@@ -1437,15 +1490,13 @@ class TestRenaming:
 class ReducedDomain(SubDomain):
     name = 'reduced'
 
-    def __init__(self, x_param, y_param, **kwargs):
-        self._x_param = x_param
-        self._y_param = y_param
+    def __init__(self, *specs, **kwargs):
+        self.specs = specs
         super().__init__(**kwargs)
 
     def define(self, dimensions):
-        x, y = dimensions
-        return {x: self._x_param if self._x_param is not None else x,
-                y: self._y_param if self._y_param is not None else y}
+        return {d: d if spec is None else spec
+                for d, spec in zip(dimensions, self.specs, strict=True)}
 
 
 class TestSubDomainFunctions:
