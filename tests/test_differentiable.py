@@ -160,7 +160,32 @@ def test_avg_mode(ndim, io):
                     for c, arg in zip(ndcoeffs.flatten(), args, strict=True)))
     assert sympy.simplify(b_avg.args[0] - expected) == 0
     assert isinstance(b_avg, SafeInv)
-    assert b_avg.base == b
+    # Guarded by every point the mean reads
+    assert {str(i) for i in b_avg.base.args} == {str(b.subs(arg)) for arg in args}
+
+
+@pytest.mark.parametrize('ndim', [2, 3])
+@pytest.mark.parametrize('io', [2, 4])
+def test_safe_harmonic_zero_neighbour(ndim, io):
+    """
+    The safe harmonic mean is zero wherever it reads a zero, as the harmonic
+    mean is, and never divides by it.
+    """
+    grid = Grid([8]*ndim)
+    v = Function(name='v', grid=grid, staggered=grid.dimensions, space_order=4)
+    b = Function(name='b', grid=grid, space_order=4, interp_order=io,
+                 avg_mode='safe_harmonic')
+    b.data_with_halo[:] = 2.
+    b.data[(4,)*ndim] = 0.
+
+    Operator(Eq(v, b)).apply()
+
+    # Every point whose mean reads the zero one
+    zeros = {tuple(i) for i in np.argwhere(v.data == 0)}
+    assert zeros == set(product(range(4 - io//2, 4 + io//2), repeat=ndim))
+    assert np.all(np.isfinite(v.data))
+    if io == 2:
+        assert np.allclose(v.data[v.data != 0], 2.)
 
 
 def test_no_interp():
