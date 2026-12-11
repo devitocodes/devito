@@ -10,7 +10,8 @@ from devito.ir.support.space import Backward, null_ispace
 from devito.ir.support.utils import AccessMode, erange, extrema
 from devito.ir.support.vector import LabeledVector, Vector
 from devito.symbolics import (
-    compare_ops, q_affine, q_comp_acc, q_constant, retrieve_indexed, search
+    compare_ops, q_affine, q_comp_acc, q_constant, retrieve_accesses, retrieve_indexed,
+    search
 )
 from devito.tools import (
     CacheInstances, Tag, as_mapper, as_tuple, cached_hash, filter_sorted, flatten,
@@ -969,7 +970,9 @@ class Scope(CacheInstances):
         loop-fusion hazard checks. Return None if the two Scopes cannot induce
         any cross-scope dependences.
         """
-        offset = len(scope0.exprs)
+        split = len(scope0.exprs)
+        # Reserve the first slot in scope1 for guard and bound reads at timestamp -1
+        offset = split + 1
 
         targets = (
             set(scope0.writes) & scope1.functions
@@ -982,7 +985,7 @@ class Scope(CacheInstances):
         def is_cross(source, sink):
             t0 = source.timestamp
             t1 = sink.timestamp
-            return t0 < offset <= t1 or t1 < offset <= t0
+            return t0 < split <= t1 or t1 < split <= t0
 
         reads = {}
         writes = {}
@@ -1098,6 +1101,28 @@ class Scope(CacheInstances):
                 yield TimedAccess(j, 'R', -1, e.ispace)
 
     @memoized_generator
+    def reads_halotouch_gen(self):
+        """
+        Generate mock reads that keep a halo exchange before its consumer.
+
+        Suppose a loop computes `v[x] = p[x + 1]` on a subdomain ending at
+        a rank boundary. The last iteration needs `p[x + 1]` from the next
+        rank. `reads_explicit_gen` records the exchange's reads of `p`. A mock
+        read of `v[x]` over that subdomain keeps the exchange before the loop's
+        write to the same elements of `v`.
+        """
+        from devito.mpi.halo_scheme import HaloTouch
+
+        for i, e in enumerate(self.exprs):
+            if isinstance(halo := e.rhs, HaloTouch):
+                # An index read by the exchange, e.g. idx[x] in p[idx[x]],
+                # already has the exchange's bounds.
+                accesses = retrieve_accesses(halo.consumer_writes, deep=True)
+                for j in accesses.difference(e.reads_explicit):
+                    ispace = halo.ispace if j in halo.consumer_writes else e.ispace
+                    yield TimedAccess(j, 'R', i, ispace)
+
+    @memoized_generator
     def reads_implicit_gen(self):
         """
         Generate all implicit reads. These are for examples the reads accesses
@@ -1149,6 +1174,7 @@ class Scope(CacheInstances):
         # AbstractFunction, and we know that by construction these can't
         # appear among the implicit reads
         return chain(self.reads_explicit_gen(),
+                     self.reads_halotouch_gen(),
                      self.reads_synchro_gen(),
                      self.reads_implicit_gen())
 

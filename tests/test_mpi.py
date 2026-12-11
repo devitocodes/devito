@@ -17,18 +17,21 @@ from devito.data import LEFT, RIGHT
 from devito.exceptions import InvalidArgument, mpi_raise
 from devito.ir import Cluster, Interval, IterationSpace
 from devito.ir.clusters.algorithms import check_halo_writes
-from devito.ir.equations import LoweredEq
+from devito.ir.equations import LoweredEq, lower_exprs
 from devito.ir.iet import (
-    Call, Conditional, FindNodes, FindSymbols, Iteration, retrieve_iteration_tree
+    Call, Conditional, DummyExpr, FindNodes, FindSymbols, FindWithin, HaloSpot, Iteration,
+    Switch, retrieve_iteration_tree
 )
 from devito.ir.support.space import Backward, Forward
 from devito.mpi import MPI
 from devito.mpi.distributed import CustomTopology
 from devito.mpi.halo_scheme import HaloScheme
 from devito.mpi.routines import (
-    ComputeCall, ComputeFunction, HaloUpdateCall, HaloUpdateList, MPICall, MPIRegion
+    ComputeCall, ComputeFunction, HaloUpdateCall, HaloUpdateList, HaloWaitCall, MPICall,
+    MPIRegion
 )
 from devito.operator.operator import ArgumentsMap
+from devito.passes.iet.mpi import _sink_halospots
 from devito.tools import Bunch
 from devito.types import Bundle
 from devito.types.dimension import ModuloDimension, RankOffset
@@ -1781,24 +1784,81 @@ class TestCodeGeneration:
             assert np.allclose(f.data_ro_domain[5:], [8., 8., 8., 6., 5.], rtol=R)
             assert np.allclose(g.data_ro_domain[0, 5:], [16., 16., 14., 13., 6.], rtol=R)
 
-    @pytest.mark.parallel(mode=1)
-    def test_avoid_merging_if_diff_functions(self, mode):
-        grid = Grid(shape=(4, 4, 4))
-        x, y, z = grid.dimensions
-
+    @pytest.fixture
+    def injection_eqs(self):
+        grid = Grid(shape=(8, 8, 8))
         u = TimeFunction(name="u", grid=grid, space_order=2)
         U = TimeFunction(name="U", grid=grid, space_order=2)
         src = SparseTimeFunction(name="src", grid=grid, nt=3, npoint=1,
                                  coordinates=np.array([(0.5, 0.5, 0.5)]))
+        src.data[:] = np.arange(1, 4).reshape(3, 1)
 
-        eqns = [Eq(u.forward, u.dx)]
-        eqns += src.inject(field=u.forward, expr=src)
-        eqns += [Eq(U.forward, U.dx + u.forward)]
+        eqs = [Eq(u.forward, u.dx), src.inject(field=u.forward, expr=src),
+               Eq(U.forward, U.dx + u.forward)]
+        return u, U, eqs
 
-        op = Operator(eqns)
-        _ = op.cfunction
+    @pytest.mark.parallel(mode=1)
+    def test_merging_diff_functions(self, mode, injection_eqs):
+        """Bundle both fields into one exchange per timestep."""
+        u, U, eqs = injection_eqs
+        (exchange,), _ = check_halo_exchanges(Operator(eqs), 1, 1)
+        assert {u, U}.issubset(exchange.functions)
 
-        check_halo_exchanges(op, 2, 2)
+    @pytest.mark.parallel(mode=[(1, 'overlap2')])
+    def test_overlap_diff_functions(self, mode, injection_eqs):
+        """Each field's core update runs between its halo update and wait."""
+        u, U, eqs = injection_eqs
+        updates, loop = check_halo_exchanges(Operator(eqs), 2, 2)
+        waits = FindNodes(HaloWaitCall).visit(loop)
+        for f, update, wait in zip((u, U), updates, waits, strict=True):
+            assert update.arguments[0] is wait.arguments[0] is f
+            core, end = FindWithin((ComputeCall, HaloWaitCall), update, wait).visit(loop)
+            assert isinstance(core, ComputeCall) and f in core.functions
+            assert end is wait
+
+    @pytest.mark.parallel(mode=[(2, 'basic'), (2, 'overlap2')])
+    def test_injection_halo_values(self, mode, injection_eqs):
+        """Compare three timesteps against unoptimized halo exchanges."""
+        u, U, eqs = injection_eqs
+        u_ref, U_ref = u.func(name='u_ref'), U.func(name='U_ref')
+        indices = np.arange(u.size_global).reshape(u.shape_global)
+        u.data[:] = u_ref.data[:] = indices % 7 + 1
+        U.data[:] = U_ref.data[:] = indices % 5 + 1
+
+        reference = Operator(eqs, opt=('advanced', {'opt-comms': False}))
+        reference(u=u_ref, U=U_ref, time_M=2)
+        Operator(eqs)(time_M=2)
+        assert np.allclose(u.data_ro_domain, u_ref.data_ro_domain, rtol=1e-7)
+        assert np.allclose(U.data_ro_domain, U_ref.data_ro_domain, rtol=1e-7)
+
+    @pytest.mark.parametrize('kind, shift', [('if', 0), ('switch', 1)])
+    def test_sink_halospots_guard_and_time_slots(self, kind, shift):
+        """Keep guard reads in place and only combine halo faces at the same time slot."""
+        grid = Grid(shape=(16,))
+        x, = grid.dimensions
+        t = grid.stepping_dim
+        f, g, u = [TimeFunction(name=i, grid=grid) for i in 'fgu']
+        f0, gl, gr, out = lower_exprs([f[t, x-1], g[t, x-1], g[t+shift, x+1], u.forward])
+
+        def scheme(rhs):
+            eq = LoweredEq(Eq(out, rhs))
+            return HaloScheme([eq], eq.ispace)
+
+        # Only the guard reads f here. The next nest needs both faces of g.
+        body = DummyExpr(out, 1)
+        guard = Conditional(f0 > 0, body) if kind == 'if' else Switch(f0 > 0, [1], [body])
+        consumer = DummyExpr(out, f0 + gl + gr)
+        first = HaloSpot(Iteration(guard, x, x.symbolic_max), scheme(f0 + gl))
+        second = HaloSpot(Iteration(consumer, x, x.symbolic_max), scheme(gr))
+        iet = Iteration([first, second], grid.time_dim, t.symbolic_max)
+
+        h0, h1 = FindNodes(HaloSpot).visit(_sink_halospots(iet))
+        if shift:
+            assert h0.halo_scheme == first.halo_scheme
+            assert h1.halo_scheme == second.halo_scheme
+        else:
+            assert h0.halo_scheme == scheme(f0)
+            assert h1.halo_scheme == scheme(gl + gr)
 
     @pytest.mark.parallel(mode=1)
     def test_merge_haloupdate_if_diff_locindices(self, mode):

@@ -24,6 +24,7 @@ from devito.ir.support.space import (
     NullInterval, null_ispace
 )
 from devito.ir.support.utils import detect_halo_writes
+from devito.mpi.halo_scheme import HaloTouch
 from devito.symbolics import DefFunction, FieldFromPointer, uxreplace
 from devito.tools import prod
 from devito.tools.data_structures import frozendict
@@ -1332,6 +1333,27 @@ class TestDependenceAnalysis:
         assert len(scope.writes[mocksym1]) == 1
         assert len(scope.reads[mocksym1]) == 2
         assert len(scope.d_all) == 9
+
+    def test_halotouch_reads(self):
+        """Use exchange bounds for input reads and consumer bounds for mock reads."""
+        grid = Grid(shape=(8,))
+        x, = grid.dimensions
+        xl = SubDimension.left('xl', x, 2)
+        slab = IterationSpace([Interval(xl)])
+        p, v = [Function(name=n, grid=grid) for n in ('p', 'v')]
+        idx = Function(name='idx', grid=grid, dtype=np.int32)
+
+        halo = HaloTouch(reads=(p[xl],), consumer_writes=(v[xl], idx[xl]), ispace=slab)
+        # The substitution makes idx[xl] a real input to the exchange
+        halo = uxreplace(halo, {p[xl]: p[idx[xl]]})
+        exchange = DummyEq(Symbol(name='exchange'), halo)
+        reads = {i for i in exchange.reads_explicit if i.is_Indexed}
+        assert reads == {p[idx[xl]], idx[xl]}
+        scope = Scope([DummyEq(v[xl], 0), exchange])
+
+        assert scope.getreads(p) == (TimedAccess(p[idx[xl]], 'R', 1, null_ispace),)
+        assert scope.getreads(idx) == (TimedAccess(idx[xl], 'R', 1, null_ispace),)
+        assert scope.getreads(v) == (TimedAccess(v[xl], 'R', 1, slab),)
 
     def test_bundle_components(self):
         grid = Grid(shape=(4, 4))

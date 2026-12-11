@@ -1,4 +1,4 @@
-from collections import Counter, defaultdict
+from collections import defaultdict
 from functools import cached_property
 from itertools import groupby
 
@@ -9,7 +9,8 @@ from devito.ir.support import (
 )
 from devito.symbolics import search
 from devito.tools import (
-    DAG, CacheInstances, as_tuple, flatten, frozendict, memoized_func, timed_pass
+    DAG, CacheInstances, as_mapper, as_tuple, flatten, frozendict, memoized_func,
+    timed_pass
 )
 
 __all__ = ['fuse']
@@ -167,7 +168,7 @@ class Fusion(Queue):
         if self.toposort:
             clusters = self._toposort(cgroups, prefix)
             if self.toposort == 'nofuse':
-                return [clusters]
+                return self._group(clusters, prefix)
         else:
             clusters = ClusterGroup(cgroups)
 
@@ -186,15 +187,19 @@ class Fusion(Queue):
                     # iteration Dimensions but different (partial) orderings
                     processed.extend(maybe_fusible)
 
-        # Maximize effectiveness of topo-sorting at next stage by only
-        # grouping together Clusters characterized by data dependencies
-        if self.toposort and prefix:
-            dag = self._build_dag(processed, prefix)
-            mapper = dag.connected_components(enumerated=True)
-            groups = groupby(processed, key=mapper.get)
-            return [ClusterGroup(tuple(g), prefix) for _, g in groups]
-        else:
-            return [ClusterGroup(processed, prefix)]
+        return self._group(processed, prefix)
+
+    def _group(self, clusters, prefix):
+        """Form contiguous ClusterGroups for scheduling at the enclosing scope."""
+        if not self.toposort or not prefix or len(clusters) == 1:
+            return [ClusterGroup(clusters, prefix)]
+
+        dag = self._build_dag(clusters, prefix)
+        # Keep both ends of each dependence and all intervening Clusters together
+        dag = dag.with_irreducible_blocks(clusters)
+        mapper = dag.connected_components(enumerated=True)
+        groups = groupby(clusters, key=mapper.get)
+        return [ClusterGroup(tuple(g), prefix) for _, g in groups]
 
     def _key(self, c):
         return Keys(c, self.fuse_tasks)
@@ -248,19 +253,52 @@ class Fusion(Queue):
 
         # Are there any ClusterGroups that could potentially be topologically
         # reordered? If not, do not waste time
-        counter = Counter(self._key(cg).strict for cg in cgroups)
-        if len(counter.most_common()) == 1 or \
-           not any(v > 1 for it, v in counter.most_common()):
+        groups = as_mapper(cgroups, key=lambda cg: self._key(cg).strict)
+        if len(groups) in (1, len(cgroups)):
             return ClusterGroup(cgroups, prefix)
 
+        remaining = {k: set(v) for k, v in groups.items()}
         dag = self._build_dag(cgroups, prefix)
 
         def choose_element(queue, scheduled):
-            if not scheduled or len(queue) == 1:
+            if scheduled:
+                k = self._key(scheduled[-1])
+                remaining[k.strict].remove(scheduled[-1])
+            if len(queue) == 1:
                 return queue.pop()
 
-            k = self._key(scheduled[-1])
             m = {i: self._key(i) for i in queue}
+
+            def tiebreak(cg):
+                # Wait for a blocked partner if our successors can share this
+                # loop. Compare the complete nests at the join. Two groups
+                # sharing x and y can still use different z subdomains.
+                partners = remaining[m[cg].strict]
+                depth = len(cg.ispace.itdims)
+                successors = {i for i in dag.graph[cg] if len(i.ispace.itdims) >= depth}
+                blocked = partners.difference(successors, queue)
+
+                has_fusible_partner = any(i[-1].ispace == cg[0].ispace for i in blocked)
+                wait = successors <= partners and has_fusible_partner
+
+                return wait, cgroups.index(cg)
+
+            if not scheduled:
+                first = min(queue, key=tiebreak)
+
+                # E.g., at prefix `x`, both `a[x, y]` and `s[x]` are ready.
+                # If `b[x, y]` needs `s[x]`, run `s[x]` before opening `y`
+                # so that `a` and `b` can share the same loop.
+                outer = (cg for cg in queue if cg.ispace < first.ispace)
+                for cg in sorted(outer, key=tiebreak):
+                    if any(dep.ispace.itdims == first.ispace.itdims
+                           for dep in dag.downstream(cg)):
+                        first = cg
+                        break
+
+                queue.remove(first)
+
+                return first
 
             # First of all, ensure we preserve the integrity of the current scope
             candidates = [i for i in queue if k.last.ispace == m[i].first.ispace]
@@ -279,15 +317,14 @@ class Fusion(Queue):
             for i in range(len(k.weak), -1, -1):
                 choosable = [e for e in candidates if m[e].weak[:i] == k.weak[:i]]
                 try:
-                    # Ensure stability
-                    e = min(choosable, key=lambda i: cgroups.index(i))
+                    e = min(choosable, key=tiebreak)
                 except ValueError:
                     continue
                 queue.remove(e)
                 return e
 
             # Fallback
-            e = min(queue, key=lambda i: cgroups.index(i))
+            e = min(queue, key=tiebreak)
             queue.remove(e)
             return e
 

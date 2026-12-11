@@ -219,7 +219,7 @@ class DeviceAdvOperator(DeviceOperatorMixin, CoreOperator):
         sregistry = kwargs['sregistry']
 
         # Toposort+Fusion (the former to expose more fusion opportunities)
-        clusters = fuse(clusters, toposort=True, options=options)
+        clusters = fuse(clusters, toposort='maximal', options=options)
 
         # Fission to increase parallelism
         clusters = fission(clusters)

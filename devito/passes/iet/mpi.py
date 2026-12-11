@@ -7,7 +7,9 @@ from devito.ir.iet import (
     Call, Expression, FindNodes, FindWithin, HaloSpot, Iteration, MapHaloSpots, MapNodes,
     Transformer, retrieve_iteration_tree
 )
+from devito.ir.iet.nodes import DoIf
 from devito.ir.support import PARALLEL, Scope
+from devito.mpi.halo_scheme import HaloSchemeException
 from devito.mpi.reduction_scheme import DistReduce
 from devito.mpi.routines import HaloExchangeBuilder, ReductionBuilder
 from devito.passes.iet.engine import iet_pass
@@ -24,8 +26,15 @@ def optimize_halospots(iet, **kwargs):
     Optimize the HaloSpots in ``iet``. HaloSpots may be dropped, hoisted,
     merged and moved around in order to improve the halo exchange performance.
     """
+    # Overlap each exchange with its consumer in modes that support it.
+    # The other MPI modes can bundle several Functions into one message.
+    mode = str(kwargs['options']['mpi'])
+    overlap = 'overlap' in mode or 'full' in mode
+
     iet = _drop_reduction_halospots(iet)
     iet = _hoist_redundant_from_conditionals(iet)
+    if overlap:
+        iet = _sink_halospots(iet)
     iet = _merge_halospots(iet)
     iet = _hoist_invariant(iet)
     iet = _drop_if_unwritten(iet, **kwargs)
@@ -113,6 +122,86 @@ def _hoist_redundant_from_conditionals(iet):
 
                 mapper.drop(hs0, f)
                 mapper.add(condition, hsf0)
+
+    iet = mapper.apply(iet)
+
+    return iet
+
+
+def _sink_halospots(iet):
+    """
+    Sink the halo exchanges of the Functions a HaloSpot does not access down to
+    the first subsequent loop nest reading them, unless written or guarded before.
+    HaloSpots of different Functions may have been merged upon lowering, while
+    each should rather overlap with the computation requiring it. Only applied in
+    MPI modes featuring such overlap.
+
+    Examples
+    --------
+    for time                          for time
+      haloupd u[t0], v[t0]              haloupd u[t0]
+      W u[t1] - R u[t0]        --->     W u[t1] - R u[t0]
+                                        haloupd v[t0]
+      W v[t1] - R v[t0], u[t1]          W v[t1] - R v[t0], u[t1]
+    """
+    def accesses(node):
+        nodes = FindNodes((Expression, DoIf)).visit(node)
+        reads = set().union(*(i.reads if i.is_Expression else i.functions for i in nodes))
+        writes = {i.write for i in nodes if i.is_Expression}
+        return reads, writes
+
+    def destination(functions, nests):
+        # The first of `nests` reading `functions`, unless written or guarded before.
+        # Lowering normally ensures neither, but dependence analysis may miss writes
+        # (e.g., through different iteration Dimensions)
+        for i in nests:
+            if isinstance(i, DoIf):
+                return None
+            reads, writes = accesses(i)
+            if functions & reads:
+                return i
+            if functions & writes:
+                return None
+        return None
+
+    mapper = HaloSpotMapper()
+    types = (HaloSpot, Iteration, Expression, DoIf)
+    for it, nodes in MapNodes(Iteration, types, 'immediate').visit(iet).items():
+        if it is None:
+            continue
+
+        # Keep only the outermost nodes. A guard is a barrier for the whole branch.
+        nests, nested = [], set()
+        for i in nodes:
+            if i not in nested:
+                nests.append(i)
+                nested.update(FindNodes(types).visit(i))
+
+        for n, hs in enumerate(nests):
+            if not isinstance(hs, HaloSpot):
+                continue
+
+            reads, writes = accesses(hs)
+            for f, hse in hs.fmapper.items():
+                functions = {f, hse.bundle}
+                if functions & (reads | writes):
+                    continue
+
+                # Move the exchange of `f` down to the first nest reading it
+                i = destination(functions, nests[n+1:])
+                if i is None:
+                    continue
+                target = mapper.get(i)
+                if target.is_HaloSpot:
+                    try:
+                        scheme = target.halo_scheme.add(f, hse)
+                    except HaloSchemeException:
+                        # The target may already exchange f at another time index
+                        continue
+                    mapper[i] = target._rebuild(halo_scheme=scheme)
+                else:
+                    mapper.add(i, hs.halo_scheme.project(f))
+                mapper.drop(hs, f)
 
     iet = mapper.apply(iet)
 

@@ -13,7 +13,7 @@ from devito import (  # noqa
     cos, norm, sin, solve, switchconfig
 )
 from devito.finite_differences.differentiable import Mul, SafeInv, Weights
-from devito.ir import Expression, FindNodes, ccode
+from devito.ir import Expression, FindNodes, Interval, IterationSpace, ccode
 from devito.ir.support.guards import GuardExpr, pairwise_or, simplify_and
 from devito.mpi.halo_scheme import HaloTouch
 from devito.passes.iet.languages.C import CPrinter
@@ -67,6 +67,27 @@ def test_guard_expr_printing(printer, cls, expected):
     flag = GuardExpr('is_writer', initvalue=cls(value > 0, value < 10))
 
     assert ccode(flag, printer=printer) == f'is_writer({expected})'
+
+
+def test_powered_function_factor_order():
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+
+    assert left._hashable_content()[-3:] == (left.name, left.indices, id(left.function))
+    left_power, right_power = left**2, right**2
+    assert Mul(right_power, left_power).args == (left_power, right_power)
+
+
+@pytest.mark.parametrize('coefficient,power', [(2.0, 1), (1.0, 2), (2.0, 2)])
+def test_named_field_order_in_sums(coefficient, power):
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+    left_sum = 1.0 + coefficient * left**power
+    right_sum = 1.0 + coefficient * right**power
+
+    assert left_sum.sort_key() < right_sum.sort_key()
 
 
 def test_float_indices():
@@ -850,14 +871,15 @@ def test_vector_access():
 def test_halo_touch():
     grid = Grid(shape=(3, 3))
     x, y = grid.dimensions
+    space = IterationSpace([Interval(x), Interval(y)])
 
     f = Function(name='f', grid=grid)
     g = Function(name='g', grid=grid)
 
     # Hashing and equality
-    ht0 = HaloTouch(f[x, y], g[x, y])
-    ht1 = HaloTouch(f[x, y], g[x, y])
-    ht2 = HaloTouch(f[x, y], g[x + 1, y + 1])
+    ht0 = HaloTouch(reads=(f[x, y], g[x, y]), ispace=space)
+    ht1 = HaloTouch(reads=(f[x, y], g[x, y]), ispace=space)
+    ht2 = HaloTouch(reads=(f[x, y], g[x + 1, y + 1]), ispace=space)
     assert hash(ht0) == hash(ht1)
     assert ht0 == ht1
     assert ht0 != ht2
@@ -865,7 +887,14 @@ def test_halo_touch():
 
     # Reconstruction
     assert ht0 == ht0._rebuild()
+    assert ht0.compare(ht0._rebuild()) == 0
     assert hash(ht0) == hash(ht0._rebuild())
+
+    # Equal points can have different bounds
+    ht3 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
+    assert ht3 != ht3._rebuild(ispace=space[:1])
+    restored, bounds = pickle.loads(pickle.dumps((ht3, space)))
+    assert restored.ispace == bounds
 
 
 def test_guard_expr_Le():
@@ -1301,10 +1330,13 @@ class TestUxreplace:
         f = Function(name='f', grid=grid)
         g = Function(name='g', grid=grid)
 
-        ht0 = HaloTouch(f[x, y])
-        ht1 = uxreplace(ht0, {f.indexed: g.indexed})
+        space = IterationSpace([Interval(x), Interval(y)])
+        ht0 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
+        assert set(retrieve_indexed(ht0)) == {f[x, y], g[x, y]}
 
-        assert ht1.args == (g[x, y],)
+        ht1 = uxreplace(ht0, {f.indexed: g.indexed, g.indexed: f.indexed})
+        assert ht1.reads == (g[x, y],)
+        assert ht1.consumer_writes == (f[x, y],)
 
     @pytest.mark.parametrize('op', [UnevalAdd, UnevalMul])
     def test_lowered_arithmetic_order(self, op):

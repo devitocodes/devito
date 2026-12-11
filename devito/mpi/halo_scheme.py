@@ -6,13 +6,14 @@ from operator import attrgetter
 
 import sympy
 from sympy import Max, Min
+from sympy.core.function import Application
 
 from devito.data import CENTER, CORE, LEFT, OWNED, RIGHT
 from devito.ir.support import Forward, Scope
 from devito.symbolics import IntDiv
 from devito.symbolics.manipulation import _uxreplace_registry
 from devito.tools import (
-    EnrichedTuple, Reconstructable, Tag, as_tuple, filter_ordered, filter_sorted, flatten,
+    EnrichedTuple, Pickable, Tag, as_tuple, filter_ordered, filter_sorted, flatten,
     frozendict, is_integer
 )
 
@@ -737,17 +738,24 @@ def process_loc_indices(raw_loc_indices, directions):
     return loc_indices, loc_dirs
 
 
-class HaloTouch(sympy.Function, Reconstructable):
+class HaloTouch(sympy.Function, Pickable):
 
     """
     A SymPy object representing halo accesses through a HaloScheme.
+
+    For `v.forward = v + p.dx` on a slab, the exchange reads `p` over the
+    full face. It also records the consumer write to `v.forward` in the
+    slab's `ispace` so the exchange precedes that update.
     """
 
-    __rargs__ = ('*args',)
-    __rkwargs__ = ('halo_scheme',)
+    __rargs__ = ('reads', 'consumer_writes')
+    __rkwargs__ = ('halo_scheme', 'ispace')
 
-    def __new__(cls, *args, halo_scheme=None, **kwargs):
-        obj = super().__new__(cls, *args)
+    def __new__(cls, reads, consumer_writes=(), *, ispace, halo_scheme=None, **kwargs):
+        # xreplace_indices walks args to shift the reads and consumer writes together.
+        obj = Application.__new__.__wrapped__(cls, tuple(reads), tuple(consumer_writes),
+                                              **kwargs)
+        obj.ispace = ispace
         obj.halo_scheme = halo_scheme
         return obj
 
@@ -760,14 +768,24 @@ class HaloTouch(sympy.Function, Reconstructable):
         return str(self)
 
     def __hash__(self):
-        return hash((self.halo_scheme, *super()._hashable_content()))
+        return hash((self.halo_scheme, self.ispace, *self.args))
 
     def __eq__(self, other):
         return (isinstance(other, HaloTouch) and
                 self.args == other.args and
-                self.halo_scheme == other.halo_scheme)
+                self.halo_scheme == other.halo_scheme and
+                self.ispace == other.ispace)
 
-    func = Reconstructable._rebuild
+    func = Pickable._rebuild
+    __reduce_ex__ = Pickable.__reduce_ex__
+
+    @property
+    def reads(self):
+        return self.args[0]
+
+    @property
+    def consumer_writes(self):
+        return self.args[1]
 
     @property
     def fmapper(self):
