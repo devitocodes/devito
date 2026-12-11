@@ -595,7 +595,9 @@ class DifferentiableOp(Differentiable):
     @sympy.cacheit
     def sort_key(self, order=None):
         coefficient, expr = self.as_coeff_Mul()
+
         base, exponent = expr.as_base_exp() if expr.is_Pow else (expr, sympy.S.One)
+
         if getattr(base, 'is_AbstractFunction', False):
             # SymPy's Expr.sort_key extracts the coefficient and exponent, then
             # reads the field's args directly. It gives 2*f(x) and 2*g(x) the
@@ -603,6 +605,7 @@ class DifferentiableOp(Differentiable):
             # this by calling the field's own sort_key, which includes its name.
             kind, args, _, _ = base.sort_key(order=order)
             return kind, args, exponent.sort_key(order=order), coefficient
+
         return super().sort_key(order=order)
 
     @cached_property
