@@ -197,7 +197,8 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
     # The stencil indices
     nweights, wdim, scale = process_weights(weights, expr, dim)
     indices, x0 = generate_indices(expr, dim, fd_order, side=side, matvec=matvec,
-                                   x0=x0, nweights=nweights)
+                                   x0=x0, nweights=nweights,
+                                   deriv_order=deriv_order)
     # Finite difference weights corresponding to the indices. Computed via the
     # `coefficients` method (`taylor` or `symbolic`)
     if weights is None:
