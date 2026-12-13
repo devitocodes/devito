@@ -281,6 +281,14 @@ petsc_return_variable_dict = {
         input_params='ksp',
         output_param=('kspnormtype',),
     ),
+    # Needs the estimate to be requested before KSPSetUp, e.g. with the
+    # option `ksp_view_singularvalues`
+    'kspcomputeextremesingularvalues': PetscReturnVariable(
+        name='KSPComputeExtremeSingularValues',
+        variable_type=(PetscScalar, PetscScalar),
+        input_params='ksp',
+        output_param=('emax', 'emin'),
+    ),
     # SNES specific -> will be extended when non-linear solvers are supported
     'snesgetiterationnumber': PetscReturnVariable(
         name='SNESGetIterationNumber',
