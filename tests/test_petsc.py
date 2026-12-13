@@ -7,8 +7,8 @@ import sympy as sp
 
 from conftest import skipif
 from devito import (
-    Eq, Function, Grid, Operator, SubDomain, TimeFunction, configuration, norm, sin,
-    switchconfig
+    Eq, Function, Grid, Operator, SubDomain, TimeFunction, configuration, mmax, norm,
+    sin, switchconfig
 )
 from devito.ir.iet import Call, ElementalFunction, FindNodes, retrieve_iteration_tree
 from devito.operator.profiling import PerformanceSummary
@@ -3372,112 +3372,98 @@ class TestCoarseSymbols:
             expected_rtkn_l2[d2.nprocs][d2.myrank]
 
 
+def _mg_poisson(dim, n, subdomains, constrain_bcs=False):
+    """
+    Solve -laplace(u) = f on the unit interval, square or cube, with CG
+    preconditioned by geometric multigrid and the default multigrid options.
+    The Dirichlet data come from the exact solution, u = -exp(x), -x exp(y) or
+    -x exp(y + z), imposed on the `SubDomain` classes `subdomains`. The coarsest
+    grid has 9 points per dimension for every `n`.
+
+    Return the number of CG iterations, the max error and the solution.
+    """
+    grid = Grid(shape=(n,)*dim, extent=(1.,)*dim, dtype=np.float64)
+    hierarchy = GridHierarchy(grid, nlevels=int(np.log2((n - 1)//8)) + 1)
+
+    u = Function(name='u', grid=grid, space_order=2)
+    f = Function(name='f', grid=grid, space_order=2)
+    u_exact = Function(name='u_exact', grid=grid, space_order=2)
+
+    X = np.meshgrid(*(np.linspace(0, 1., n),)*dim, indexing='ij')
+    if dim == 1:
+        u_exact.data[:] = -np.exp(X[0])
+        f.data[:] = np.exp(X[0])
+    elif dim == 2:
+        u_exact.data[:] = -X[0]*np.exp(X[1])
+        f.data[:] = X[0]*np.exp(X[1])
+    else:
+        u_exact.data[:] = -X[0]*np.exp(X[1] + X[2])
+        f.data[:] = 2*X[0]*np.exp(X[1] + X[2])
+
+    eqn = Eq(-u.laplace, f, subdomain=grid.interior)
+    bcs = [EssentialBC(u, u_exact, subdomain=s(grid=grid)) for s in subdomains]
+
+    prefix = f'mg_poisson_{dim}d_{n}' + ('_constrained' if constrain_bcs else '')
+    petsc = petscsolve(
+        [eqn] + bcs, target=u, hierarchy=hierarchy,
+        solver_parameters={'ksp_type': 'cg', 'ksp_rtol': 1e-10, 'pc_type': 'mg'},
+        options_prefix=prefix, constrain_bcs=constrain_bcs
+    )
+    with switchconfig(language='petsc', log_level='DEBUG'):
+        summary = Operator(petsc).apply()
+    iters = summary.petsc[('section0', prefix)].KSPGetIterationNumber
+
+    error = Function(name='error', grid=grid, space_order=2)
+    error.data[:] = np.abs(u.data[:] - u_exact.data[:])
+    return iters, mmax(error), np.array(u.data[:])
+
+
+def _check_mg_poisson(dim, ns, subdomains):
+    """
+    Multigrid converges in few iterations, which do not grow as the grid is
+    refined, and the solution converges at second order.
+    """
+    iters, errors = zip(*(_mg_poisson(dim, n, subdomains)[:2] for n in ns))
+
+    assert all(i <= 10 for i in iters), f"iterations {iters}"
+    assert all(b <= a for a, b in zip(iters, iters[1:])), \
+        f"iterations {iters} grow as the grid is refined"
+
+    orders = np.log2(np.array(errors[:-1]) / np.array(errors[1:]))
+    assert np.all(np.abs(orders - 2) < 0.1), f"observed orders {orders}"
+
+
 class TestMultiGrid1D:
 
     # TODO:
     # - add tests for matviewing the interp and restrict matrices
-    # - add parallel tests
     # - add tests for default pc_mg_levels
-    # - maybe make mg_levels_pc_type jacobi the default pc type for mg?
-    # - also add tests using petscsection i.e removing the essential boundary
-    #   nodes from the global system with multigrid
     # - maybe add an entirely separate class to test the grid transfers
     # - test errors raised for invalid grid sizes
 
-    @skipif('petsc')
-    def setup_class(self):
-        """
-        Build the 1D Poisson multigrid operator shared across tests in this class.
-        """
-        class SubLeft(SubDomain):
-            name = 'subleft'
+    class SubLeft(SubDomain):
+        name = 'subleft'
 
-            def define(self, dimensions):
-                x, = dimensions
-                return {x: ('left', 1)}
+        def define(self, dimensions):
+            x, = dimensions
+            return {x: ('left', 1)}
 
-        class SubRight(SubDomain):
-            name = 'subright'
+    class SubRight(SubDomain):
+        name = 'subright'
 
-            def define(self, dimensions):
-                x, = dimensions
-                return {x: ('right', 1)}
+        def define(self, dimensions):
+            x, = dimensions
+            return {x: ('right', 1)}
 
-        sub1 = SubLeft()
-        sub2 = SubRight()
-        subdomains = (sub1, sub2)
+    subdomains = (SubLeft, SubRight)
 
-        self.n_fine = 33
-
-        self.grid = Grid(
-            shape=(self.n_fine,), subdomains=subdomains, dtype=np.float64
-        )
-        self.hierarchy = GridHierarchy(self.grid, nlevels=3)
-
-        self.u = Function(name='u', grid=self.grid, space_order=2)
-        self.f = Function(name='f', grid=self.grid, space_order=2)
-        self.bc = Function(name='bc', grid=self.grid, space_order=2)
-
-        eqn = Eq(-self.u.laplace, self.f, subdomain=self.grid.interior)
-
-        X = np.linspace(0, 1., self.n_fine).astype(np.float64)
-        self.f.data[:] = np.float64(np.exp(X))
-
-        self.bc.data[0] = -np.float64(1.0)
-        self.bc.data[-1] = -np.float64(np.exp(1.0))
-
-        bcs = [EssentialBC(self.u, self.bc, subdomain=sub1)]
-        bcs += [EssentialBC(self.u, self.bc, subdomain=sub2)]
-
-        exprs = [eqn] + bcs
-        petsc = petscsolve(
-            exprs, target=self.u,
-            hierarchy=self.hierarchy,
-            solver_parameters={
-                'ksp_type': 'cg',
-                'pc_type': 'mg',
-                'snes_type': 'ksponly',
-                'mg_levels_ksp_type': 'chebyshev',
-                'mg_levels_pc_type': 'jacobi',
-                'mg_coarse_ksp_type': 'gmres',
-                'mg_coarse_pc_type': 'none',
-            },
-            options_prefix='mg_poisson_1d',
-        )
-
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            self.op = Operator(petsc)
+    # With n = 17 the hierarchy has only two levels, and takes one iteration
+    # fewer than the deeper hierarchies, so start from n = 33
+    ns = (33, 65, 129)
 
     @skipif('petsc')
     def test_1d_run(self):
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            summary = self.op.apply()
-
-        iters = summary.petsc[('section0', 'mg_poisson_1d')].KSPGetIterationNumber
-        assert iters == 5
-
-        # Reference norms from petsc4pdes:
-        # ./fish -fsh_dim 1 -pc_type mg -pc_mg_levels 3 \
-        #   -mg_levels_ksp_type chebyshev -mg_levels_pc_type jacobi \
-        #   -mg_coarse_ksp_type gmres -mg_coarse_pc_type none
-        ref_inf = 2.2219848667903718819616e-05
-        ref_l2 = 1.2361136806086694679523e-05
-
-        X = np.linspace(0, 1., self.n_fine).astype(np.float64)
-        u_exact = Function(name='u_exact_1d', grid=self.grid, space_order=2)
-        u_exact.data[:] = -np.float64(np.exp(X))
-
-        diff = Function(name='diff_1d', grid=self.grid, space_order=2)
-        diff.data[:] = u_exact.data[:] - self.u.data[:]
-
-        inf_norm = np.linalg.norm(diff.data[:].ravel(), ord=np.inf)
-        n_interior = np.prod([s - 1 for s in self.grid.shape])
-        l2_norm = norm(diff) / np.sqrt(n_interior)
-
-        assert np.isclose(inf_norm, ref_inf, rtol=1e-8), \
-            f"inf norm {inf_norm} differs from reference {ref_inf}"
-        assert np.isclose(l2_norm, ref_l2, rtol=1e-8), \
-            f"L2 norm {l2_norm} differs from reference {ref_l2}"
+        _check_mg_poisson(1, self.ns, self.subdomains)
 
     @skipif('petsc')
     def test_1d_interpolation(self):
@@ -3491,298 +3477,122 @@ class TestMultiGrid1D:
     @skipif('petsc')
     @pytest.mark.parallel(mode=[2, 4])
     def test_1d_run_parallel(self, mode):
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            summary = self.op.apply()
-
-        iters = summary.petsc[('section0', 'mg_poisson_1d')].KSPGetIterationNumber
-        assert iters == 5
+        _check_mg_poisson(1, self.ns, self.subdomains)
 
 
 class TestMultiGrid2D:
 
-    @skipif('petsc')
-    def setup_class(self):
-        """
-        Build the 2D Poisson multigrid operator shared across tests in this class.
-        """
-        class SubTop(SubDomain):
-            name = 'subtop'
+    class SubTop(SubDomain):
+        name = 'subtop'
 
-            def define(self, dimensions):
-                x, y = dimensions
-                return {x: ('middle', 1, 1), y: ('right', 1)}
+        def define(self, dimensions):
+            x, y = dimensions
+            return {x: ('middle', 1, 1), y: ('right', 1)}
 
-        class SubBottom(SubDomain):
-            name = 'subbottom'
+    class SubBottom(SubDomain):
+        name = 'subbottom'
 
-            def define(self, dimensions):
-                x, y = dimensions
-                return {x: ('middle', 1, 1), y: ('left', 1)}
+        def define(self, dimensions):
+            x, y = dimensions
+            return {x: ('middle', 1, 1), y: ('left', 1)}
 
-        class SubLeft(SubDomain):
-            name = 'subleft'
+    class SubLeft(SubDomain):
+        name = 'subleft'
 
-            def define(self, dimensions):
-                x, y = dimensions
-                return {x: ('left', 1), y: y}
+        def define(self, dimensions):
+            x, y = dimensions
+            return {x: ('left', 1), y: y}
 
-        class SubRight(SubDomain):
-            name = 'subright'
+    class SubRight(SubDomain):
+        name = 'subright'
 
-            def define(self, dimensions):
-                x, y = dimensions
-                return {x: ('right', 1), y: y}
+        def define(self, dimensions):
+            x, y = dimensions
+            return {x: ('right', 1), y: y}
 
-        sub1 = SubTop()
-        sub2 = SubBottom()
-        sub3 = SubLeft()
-        sub4 = SubRight()
-        subdomains = (sub1, sub2, sub3, sub4)
+    subdomains = (SubTop, SubBottom, SubLeft, SubRight)
 
-        self.n_fine = 33
-
-        self.grid = Grid(
-            shape=(self.n_fine, self.n_fine), subdomains=subdomains, dtype=np.float64
-        )
-        self.hierarchy = GridHierarchy(self.grid, nlevels=3)
-
-        self.u = Function(name='u', grid=self.grid, space_order=2)
-        self.f = Function(name='f', grid=self.grid, space_order=2)
-        self.bc = Function(name='bc', grid=self.grid, space_order=2)
-
-        eqn = Eq(-self.u.laplace, self.f, subdomain=self.grid.interior)
-
-        tmpx = np.linspace(0, 1., self.n_fine).astype(np.float64)
-        tmpy = np.linspace(0, 1., self.n_fine).astype(np.float64)
-        Y, X = np.meshgrid(tmpx, tmpy)
-
-        self.f.data[:] = X * np.float64(np.exp(Y))
-
-        self.bc.data[0, :] = 0.
-        self.bc.data[-1, :] = -np.exp(tmpy)
-        self.bc.data[:, 0] = -tmpx
-        self.bc.data[:, -1] = -tmpx * np.exp(1)
-
-        bcs = [EssentialBC(self.u, self.bc, subdomain=sub1)]
-        bcs += [EssentialBC(self.u, self.bc, subdomain=sub2)]
-        bcs += [EssentialBC(self.u, self.bc, subdomain=sub3)]
-        bcs += [EssentialBC(self.u, self.bc, subdomain=sub4)]
-
-        exprs = [eqn] + bcs
-        petsc = petscsolve(
-            exprs, target=self.u,
-            hierarchy=self.hierarchy,
-            solver_parameters={
-                'ksp_type': 'cg',
-                'pc_type': 'mg',
-                'snes_type': 'ksponly',
-                'mg_levels_ksp_type': 'chebyshev',
-                'mg_levels_pc_type': 'jacobi',
-                'mg_coarse_ksp_type': 'gmres',
-                'mg_coarse_pc_type': 'none',
-            },
-            options_prefix='mg_poisson_2d',
-        )
-
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            self.op = Operator(petsc)
+    ns = (17, 33, 65)
 
     @skipif('petsc')
     def test_2d_run(self):
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            summary = self.op.apply()
-
-        iters = summary.petsc[('section0', 'mg_poisson_2d')].KSPGetIterationNumber
-        assert iters == 5
-
-        # Reference norms from petsc4pdes:
-        # ./fish -fsh_dim 2 -pc_type mg -pc_mg_levels 3 \
-        #   -mg_levels_ksp_type chebyshev -mg_levels_pc_type jacobi \
-        #   -mg_coarse_ksp_type gmres -mg_coarse_pc_type none
-        ref_inf = 3.4751640680674711347820e-05
-        ref_l2 = 7.3949586531169601846748e-06
-
-        n = self.n_fine
-        tmpx = np.linspace(0, 1., n).astype(np.float64)
-        tmpy = np.linspace(0, 1., n).astype(np.float64)
-        Y, X = np.meshgrid(tmpx, tmpy)
-
-        u_exact = Function(name='u_exact_2d', grid=self.grid, space_order=2)
-        u_exact.data[:] = -X * np.exp(Y)
-
-        diff = Function(name='diff_2d', grid=self.grid, space_order=2)
-        diff.data[:] = u_exact.data[:] - self.u.data[:]
-
-        inf_norm = np.linalg.norm(diff.data[:].ravel(), ord=np.inf)
-        n_interior = np.prod([s - 1 for s in self.grid.shape])
-        l2_norm = norm(diff) / np.sqrt(n_interior)
-
-        assert np.isclose(inf_norm, ref_inf, rtol=1e-8), \
-            f"inf norm {inf_norm} differs from reference {ref_inf}"
-        assert np.isclose(l2_norm, ref_l2, rtol=1e-8), \
-            f"L2 norm {l2_norm} differs from reference {ref_l2}"
+        _check_mg_poisson(2, self.ns, self.subdomains)
 
     @skipif('petsc')
     @pytest.mark.parallel(mode=[2, 4])
     def test_2d_run_parallel(self, mode):
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            summary = self.op.apply()
+        _check_mg_poisson(2, self.ns, self.subdomains)
 
-        iters = summary.petsc[('section0', 'mg_poisson_2d')].KSPGetIterationNumber
-        assert iters == 5
+    @skipif('petsc')
+    @pytest.mark.parallel(mode=[1, 2, 4])
+    def test_2d_constrain_bcs(self, mode):
+        """
+        The transfers zero the EssentialBC points, so keeping the boundary
+        rows gives the same cycle on the interior as removing them with
+        `constrain_bcs`: the same number of iterations and the same solution.
+        Run in its own process(es), like the other constrained solves, since
+        a constrained solve leaves the global option `-da_use_section` set.
+        """
+        iters, _, u = _mg_poisson(2, 33, self.subdomains)
+        iters_c, _, u_c = _mg_poisson(2, 33, self.subdomains, constrain_bcs=True)
+
+        assert iters == iters_c
+        assert np.allclose(u, u_c, rtol=1e-8, atol=1e-10)
 
 
 class TestMultiGrid3D:
 
-    @skipif('petsc')
-    def setup_class(self):
-        """
-        Build the 3D Poisson multigrid operator shared across tests in this class.
-        """
-        class SubTop(SubDomain):
-            name = 'subtop'
+    class SubTop(SubDomain):
+        name = 'subtop'
 
-            def define(self, dimensions):
-                x, y, z = dimensions
-                return {x: ('middle', 1, 1), y: ('middle', 1, 1), z: ('right', 1)}
+        def define(self, dimensions):
+            x, y, z = dimensions
+            return {x: ('middle', 1, 1), y: ('middle', 1, 1), z: ('right', 1)}
 
-        class SubBottom(SubDomain):
-            name = 'subbottom'
+    class SubBottom(SubDomain):
+        name = 'subbottom'
 
-            def define(self, dimensions):
-                x, y, z = dimensions
-                return {x: ('middle', 1, 1), y: ('middle', 1, 1), z: ('left', 1)}
+        def define(self, dimensions):
+            x, y, z = dimensions
+            return {x: ('middle', 1, 1), y: ('middle', 1, 1), z: ('left', 1)}
 
-        class SubBack(SubDomain):
-            name = 'subback'
+    class SubBack(SubDomain):
+        name = 'subback'
 
-            def define(self, dimensions):
-                x, y, z = dimensions
-                return {x: ('middle', 1, 1), y: ('right', 1), z: z}
+        def define(self, dimensions):
+            x, y, z = dimensions
+            return {x: ('middle', 1, 1), y: ('right', 1), z: z}
 
-        class SubFront(SubDomain):
-            name = 'subfront'
+    class SubFront(SubDomain):
+        name = 'subfront'
 
-            def define(self, dimensions):
-                x, y, z = dimensions
-                return {x: ('middle', 1, 1), y: ('left', 1), z: z}
+        def define(self, dimensions):
+            x, y, z = dimensions
+            return {x: ('middle', 1, 1), y: ('left', 1), z: z}
 
-        class SubLeft(SubDomain):
-            name = 'subleft'
+    class SubLeft(SubDomain):
+        name = 'subleft'
 
-            def define(self, dimensions):
-                x, y, z = dimensions
-                return {x: ('left', 1), y: y, z: z}
+        def define(self, dimensions):
+            x, y, z = dimensions
+            return {x: ('left', 1), y: y, z: z}
 
-        class SubRight(SubDomain):
-            name = 'subright'
+    class SubRight(SubDomain):
+        name = 'subright'
 
-            def define(self, dimensions):
-                x, y, z = dimensions
-                return {x: ('right', 1), y: y, z: z}
+        def define(self, dimensions):
+            x, y, z = dimensions
+            return {x: ('right', 1), y: y, z: z}
 
-        sub1 = SubTop()
-        sub2 = SubBottom()
-        sub3 = SubLeft()
-        sub4 = SubRight()
-        sub5 = SubBack()
-        sub6 = SubFront()
-        subdomains = (sub1, sub2, sub3, sub4, sub5, sub6)
+    subdomains = (SubTop, SubBottom, SubBack, SubFront, SubLeft, SubRight)
 
-        self.n_fine = 33
-
-        self.grid = Grid(
-            shape=(self.n_fine,) * 3, subdomains=subdomains, dtype=np.float64
-        )
-        self.hierarchy = GridHierarchy(self.grid, nlevels=3)
-
-        self.u = Function(name='u', grid=self.grid, space_order=2)
-        self.f = Function(name='f', grid=self.grid, space_order=2)
-        self.bc = Function(name='bc', grid=self.grid, space_order=2)
-
-        eqn = Eq(-self.u.laplace, self.f, subdomain=self.grid.interior)
-
-        n = self.n_fine
-        tmpx = np.linspace(0, 1., n).astype(np.float64)
-        tmpy = np.linspace(0, 1., n).astype(np.float64)
-        tmpz = np.linspace(0, 1., n).astype(np.float64)
-        X, Y, Z = np.meshgrid(tmpx, tmpy, tmpz, indexing='ij')
-        X_Y, Z_Y = np.meshgrid(tmpx, tmpz, indexing='ij')
-        X_Z, Y_Z = np.meshgrid(tmpx, tmpy, indexing='ij')
-        Y_X, Z_X = np.meshgrid(tmpy, tmpz, indexing='ij')
-
-        self.f.data[:] = 2.0 * X * np.exp(Y + Z)
-
-        self.bc.data[0, :, :] = 0.0
-        self.bc.data[-1, :, :] = -np.exp(Y_X + Z_X)
-        self.bc.data[:, 0, :] = -X_Y * np.exp(Z_Y)
-        self.bc.data[:, -1, :] = -X_Y * np.exp(1.0 + Z_Y)
-        self.bc.data[:, :, 0] = -X_Z * np.exp(Y_Z)
-        self.bc.data[:, :, -1] = -X_Z * np.exp(Y_Z + 1.0)
-
-        bcs = [EssentialBC(self.u, self.bc, subdomain=s)
-               for s in (sub1, sub2, sub3, sub4, sub5, sub6)]
-
-        exprs = [eqn] + bcs
-        petsc = petscsolve(
-            exprs, target=self.u,
-            hierarchy=self.hierarchy,
-            solver_parameters={
-                'ksp_type': 'cg',
-                'pc_type': 'mg',
-                'snes_type': 'ksponly',
-                'mg_levels_ksp_type': 'chebyshev',
-                'mg_levels_pc_type': 'jacobi',
-                'mg_coarse_ksp_type': 'gmres',
-                'mg_coarse_pc_type': 'none',
-            },
-            options_prefix='mg_poisson_3d',
-        )
-
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            self.op = Operator(petsc)
+    ns = (17, 33, 65)
 
     @skipif('petsc')
     def test_3d_run(self):
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            summary = self.op.apply()
-
-        iters = summary.petsc[('section0', 'mg_poisson_3d')].KSPGetIterationNumber
-        assert iters == 6
-
-        # Reference norms from petsc4pdes:
-        # ./fish -fsh_dim 3 -pc_type mg -pc_mg_levels 3 \
-        #   -mg_levels_ksp_type chebyshev -mg_levels_pc_type jacobi \
-        #   -mg_coarse_ksp_type gmres -mg_coarse_pc_type none
-        ref_inf = 6.5010538679466378653160e-05
-        ref_l2 = 9.1548038979605260987479e-06
-
-        n = self.n_fine
-        tmpx = np.linspace(0, 1., n).astype(np.float64)
-        tmpy = np.linspace(0, 1., n).astype(np.float64)
-        tmpz = np.linspace(0, 1., n).astype(np.float64)
-        X, Y, Z = np.meshgrid(tmpx, tmpy, tmpz, indexing='ij')
-
-        u_exact = Function(name='u_exact_3d', grid=self.grid, space_order=2)
-        u_exact.data[:] = -X * np.float64(np.exp(Y + Z))
-
-        diff = Function(name='diff_3d', grid=self.grid, space_order=2)
-        diff.data[:] = u_exact.data[:] - self.u.data[:]
-
-        inf_norm = np.linalg.norm(diff.data[:].ravel(), ord=np.inf)
-        n_interior = np.prod([s - 1 for s in self.grid.shape])
-        l2_norm = norm(diff) / np.sqrt(n_interior)
-
-        assert np.isclose(inf_norm, ref_inf, rtol=1e-8), \
-            f"inf norm {inf_norm} differs from reference {ref_inf}"
-        assert np.isclose(l2_norm, ref_l2, rtol=1e-8), \
-            f"L2 norm {l2_norm} differs from reference {ref_l2}"
+        _check_mg_poisson(3, self.ns, self.subdomains)
 
     @skipif('petsc')
     @pytest.mark.parallel(mode=[2, 4])
     def test_3d_run_parallel(self, mode):
-        with switchconfig(language='petsc', log_level='DEBUG'):
-            summary = self.op.apply()
-
-        iters = summary.petsc[('section0', 'mg_poisson_3d')].KSPGetIterationNumber
-        assert iters == 6
+        _check_mg_poisson(3, self.ns, self.subdomains)

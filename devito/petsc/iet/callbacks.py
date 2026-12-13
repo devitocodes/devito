@@ -11,6 +11,7 @@ from devito.petsc.types import (
     CallbackShellStruct, CallbackUserStruct, DMCast, MainUserStruct, PetscInt,
     PetscObjectCast, PointerDM, ProlongCtx, ShellStruct, UserCtxArray
 )
+from devito.petsc.types.equation import ZeroRow
 from devito.petsc.types.macros import petsc_func_begin_user
 from devito.petsc.types.modes import InsertMode
 from devito.petsc.types.multigrid import GlobalStartScalar
@@ -21,6 +22,8 @@ from devito.symbolics.unevaluation import Mul
 from devito.tools import filter_ordered
 from devito.types import Dimension, Temp, TempArray
 from devito.types.basic import AbstractFunction
+from devito.types.equation import Eq
+from devito.types.grid import SubDomainSet
 from devito.types.misc import PostIncrementIndex
 
 
@@ -1760,9 +1763,41 @@ class MultigridCallbackMixin:
     def make_coarsen_efunc(self):
         return self._make_coarsen_efunc
 
+    def _zero_essential_bc_eqs(self, array):
+        """
+        Equations that zero `array` on the points of the `EssentialBC`s.
+
+        On these points the multigrid correction is zero, so each transfer
+        zeroes them in its output, as Firedrake does: the interpolation in
+        the fine output, and the restriction in the coarse output. This keeps
+        the coarse grid correction consistent with the coarse operators, whose
+        interior rows already exclude the boundary columns (`ZeroColumn`).
+
+        TOOD: FX ME - should work for Border
+        Constrained `EssentialBC`s are not in the global vectors, so they need
+        nothing. `SubDomainSet`s (e.g. a `Border`) are not yet carried to the
+        coarse levels, so they are skipped.
+        """
+        constrain_bc = self.field_data.constrain_bc or {}
+        constrained = {
+            e.subdomain for cbc in constrain_bc.values()
+            for e in cbc.point_bc_exprs
+        }
+        subdomains = filter_ordered(
+            m.subdomain for m in self.field_data.jacobian.matvecs
+            if isinstance(m, ZeroRow)
+        )
+        return [
+            Eq(array, 0., subdomain=s) for s in subdomains
+            if s not in constrained and not isinstance(s, SubDomainSet)
+        ]
+
     def _make_interpolation_matmult(self, prefix='InterpolationMult'):
-        # grab interpolation equations
-        eqns = self.multigrid_metadata.interpolation.interp_eqs
+        # grab interpolation equations, then zero the fine output on the
+        # EssentialBC points
+        interpolation = self.multigrid_metadata.interpolation
+        eqns = list(interpolation.interp_eqs) \
+            + self._zero_essential_bc_eqs(interpolation.yf)
         irs, _ = self.rcompile(
             eqns, options={'mpi': False}, sregistry=self.sregistry,
             concretize_mapper=self.concretize_mapper
@@ -1787,22 +1822,14 @@ class MultigridCallbackMixin:
         dmc = FieldFromPointer(sobjs['dmc'], pctx)
         dmf = FieldFromPointer(sobjs['dmf'], pctx)
 
-        body = self._create_grid_transfer_body(
+        # Interpolation loops over the fine points, so its loop bounds and
+        # SubDomain thicknesses come from the fine level's context
+        return self._create_grid_transfer_body(
             body,
             read_dm=dmc, read_glob=sobjs['xcoarse'], read_local=objs['xloc'],
             write_dm=dmf, write_glob=sobjs['yfine'], write_local=objs['yloc'],
+            zero_read_local=True, ctx=sobjs['uctx_f'],
         )
-
-        # Interpolation loops over fine indices, so remap loop bounds to uctx_f.
-        uctx_c = sobjs['uctx_c']
-        uctx_f = sobjs['uctx_f']
-        subs = {
-            FieldFromPointer(sym, FieldFromPointer(uctx_c._C_symbol, pctx)):
-                FieldFromPointer(sym, FieldFromPointer(uctx_f._C_symbol, pctx))
-            for d in self.field_data.space_dimensions
-            for sym in (d.symbolic_min, d.symbolic_max)
-        }
-        return Uxreplace(subs).visit(body)
 
     def _create_restriction_matvec_body(self, body):
         sobjs = self.solver_objs
@@ -1827,9 +1854,15 @@ class MultigridCallbackMixin:
     def _create_grid_transfer_body(self, body, read_dm, read_glob,
                                    read_local, write_dm, write_glob,
                                    write_local, zero_read_local=False,
-                                   scatter_mode=None, extra_get_restore=()):
+                                   scatter_mode=None, extra_get_restore=(),
+                                   ctx=None):
         """
         Shared body builder for InterpolationMult and RestrictionMult.
+
+        Each transfer loops over the points of its output level, and `ctx` is
+        the user context of that level (default: the coarse level, as for the
+        restriction). All struct fields except the global starts are read
+        from it.
         """
         if scatter_mode is None:
             scatter_mode = insert_values
@@ -1968,7 +2001,7 @@ class MultigridCallbackMixin:
                     )
             else:
                 subs[i._C_symbol] = FieldFromPointer(
-                    i._C_symbol, FieldFromPointer(uctx_c._C_symbol, pctx)
+                    i._C_symbol, FieldFromPointer((ctx or uctx_c)._C_symbol, pctx)
                 )
                 self._struct_params.append(i)
         body = Uxreplace(subs).visit(body)
@@ -2071,7 +2104,10 @@ class MultigridCallbackMixin:
         return self._make_interpolation_efunc
 
     def _make_restriction_matmult(self, prefix='RestrictionMult'):
-        eqns = [self.multigrid_metadata.interpolation.restrict_eq]
+        # the restriction, then zero the coarse output on the EssentialBC points
+        interpolation = self.multigrid_metadata.interpolation
+        eqns = [interpolation.restrict_eq] \
+            + self._zero_essential_bc_eqs(interpolation.xc)
         irs, _ = self.rcompile(
             eqns, options={'mpi': False}, sregistry=self.sregistry,
             concretize_mapper=self.concretize_mapper
