@@ -163,6 +163,19 @@ class TestCollectDerivatives:
         assert eq != leq
         assert leq.rhs == 0.4 + a*(hx + (dt*u + dt*v).dx)
 
+    def test_collect_in_nested_sum(self):
+        """Keep inner collections even if the outer sum has nothing to collect."""
+        grid = Grid(shape=(10, 10))
+
+        a = Function(name="a", grid=grid)
+        u = TimeFunction(name="u", grid=grid)
+        v = TimeFunction(name="v", grid=grid)
+
+        eq = Eq(u.forward, a*(u.dx + v.dx) + u.dy)
+        leq = collect_derivatives([eq])[0]
+
+        assert leq.rhs == a*(u + v).dx + u.dy
+
     def test_nocollection_subdims(self):
         grid = Grid(shape=(10, 10))
         xi, yi = grid.interior.dimensions
