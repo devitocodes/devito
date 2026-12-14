@@ -96,6 +96,11 @@ class Grid(CartesianDiscretization, ArgProvider):
     comm : MPI communicator, optional
         The set of processes over which the grid is distributed. Only relevant in
         case of MPI execution.
+    padding : int or tuple of int or tuple of (int, int), optional
+        Number of points, within ``shape``, reserved on each side of each
+        Dimension for boundary treatments. Defines the ``physical`` SubDomain,
+        the domain minus the padding, and the ``boundary`` slabs that cover
+        the padding. Defaults to no padding.
 
     Examples
     --------
@@ -149,7 +154,7 @@ class Grid(CartesianDiscretization, ArgProvider):
 
     def __init__(self, shape, extent=None, origin=None, dimensions=None,
                  spacing=None, time_dimension=None, dtype=np.float32,
-                 subdomains=None, comm=None, topology=None):
+                 subdomains=None, comm=None, topology=None, padding=None):
         shape = as_tuple(shape)
 
         # Create or pull the SpaceDimensions
@@ -176,6 +181,8 @@ class Grid(CartesianDiscretization, ArgProvider):
             dimensions = dimensions
 
         super().__init__(shape, dimensions, dtype)
+
+        self._padding = normalize_padding(padding, shape)
 
         # Create a Distributor, used internally to implement domain decomposition
         # by all Functions defined on this Grid
@@ -314,6 +321,27 @@ class Grid(CartesianDiscretization, ArgProvider):
         return self.subdomains['interior']
 
     @property
+    def padding(self):
+        """Points reserved on the (left, right) side of each Dimension."""
+        return DimensionTuple(*self._padding, getters=self.dimensions)
+
+    @cached_property
+    def physical(self):
+        """The SubDomain left once the padding is removed."""
+        return Physical(grid=self)
+
+    @cached_property
+    def boundary(self):
+        """
+        The slabs covering the padding, one per padded side. Together with
+        ``physical`` they partition the Grid: every point is in exactly one.
+        """
+        return tuple(BoundarySlab(d, side, grid=self)
+                     for d, widths in zip(self.dimensions, self._padding, strict=True)
+                     for side, width in zip(('left', 'right'), widths, strict=True)
+                     if width > 0)
+
+    @property
     def volume_cell(self):
         """Volume of a single cell e.g  h_x*h_y*h_z in 3D."""
         return sympy.prod(d.spacing for d in self.dimensions).subs(self.spacing_map)
@@ -442,6 +470,9 @@ class Grid(CartesianDiscretization, ArgProvider):
         state = self.__dict__.copy()
         # A Distributor wraps an MPI communicator, which can't and shouldn't be pickled
         state.pop('_distributor')
+        # The padding SubDomains are rebuilt lazily from `_padding`
+        state.pop('physical', None)
+        state.pop('boundary', None)
         return state
 
     def __setstate__(self, state):
@@ -1594,6 +1625,103 @@ class Interior(SubDomain):
 
     def define(self, dimensions):
         return {d: ('middle', 1, 1) for d in dimensions}
+
+
+class Physical(SubDomain):
+
+    """
+    The computational domain minus the Grid padding.
+    """
+
+    name = 'physical'
+
+    def define(self, dimensions):
+        return {d: ('middle', left, right)
+                for d, (left, right) in zip(dimensions, self.grid.padding,
+                                            strict=True)}
+
+
+class BoundarySlab(SubDomain):
+
+    """
+    The slab of Grid padding on one side of one Dimension.
+
+    The slabs of a Grid do not overlap. The slab of the i-th Dimension spans
+    the whole of the Dimensions before it and the physical part of those
+    after it, so the edges and corners belong to the slab of the last
+    Dimension reaching them. A boundary on the last Dimension, such as the
+    free surface on top of a seismic model, thus spans the whole side.
+
+    Parameters
+    ----------
+    dimension : SpaceDimension
+        The Dimension the slab is normal to.
+    side : str
+        'left' or 'right'.
+    grid : Grid, optional
+        The Grid the slab belongs to.
+    """
+
+    def __init__(self, dimension, side, grid=None):
+        if side not in ('left', 'right'):
+            raise ValueError(f"Expected side 'left' or 'right', not `{side}`")
+        self.dimension = dimension
+        self.side = side
+        self.name = f'boundary_{dimension.name}_{side}'
+        super().__init__(grid=grid)
+
+    @property
+    def width(self):
+        """Number of points the slab spans along `dimension`."""
+        left, right = self.grid.padding[self.dimension]
+        return left if self.side == 'left' else right
+
+    def define(self, dimensions):
+        index = dimensions.index(self.dimension)
+        mapping = {}
+        for i, (d, (left, right)) in enumerate(zip(dimensions, self.grid.padding,
+                                                   strict=True)):
+            if i > index:
+                mapping[d] = ('middle', left, right)
+            elif i == index:
+                mapping[d] = (self.side, self.width)
+            else:
+                # `('middle', 0, 0)` rather than `d`, so that the slab never
+                # iterates the Grid's own Dimension
+                mapping[d] = ('middle', 0, 0)
+        return mapping
+
+
+def normalize_padding(padding, shape):
+    """
+    Padding as a tuple of (left, right) widths, one per Dimension.
+
+    Parameters
+    ----------
+    padding : None or int or tuple of int or tuple of (int, int)
+        The padding, uniform or per Dimension, symmetric or per side.
+    shape : tuple of int
+        Shape of the Grid.
+    """
+    if padding is None:
+        padding = 0
+    if is_integer(padding):
+        padding = (padding,)*len(shape)
+    padding = as_tuple(padding)
+    if len(padding) != len(shape):
+        raise ValueError(f"Expected padding for {len(shape)} Dimensions, "
+                         f"got `{padding}`")
+
+    normalized = []
+    for p, s in zip(padding, shape, strict=True):
+        left, right = (p, p) if is_integer(p) else as_tuple(p)
+        if not (is_integer(left) and is_integer(right)) or min(left, right) < 0:
+            raise ValueError(f"Padding must be non-negative integers, got `{p}`")
+        if left + right >= s:
+            raise ValueError(f"Padding `{(left, right)}` leaves no physical point "
+                             f"in a Dimension of size {s}")
+        normalized.append((int(left), int(right)))
+    return tuple(normalized)
 
 
 preset_subdomains = [Domain, Interior]
