@@ -8,8 +8,8 @@ from devito.passes.iet.linearization import Stride
 from devito.petsc.iet.nodes import MatShellSetOp, PETScCallable, PetscCallback, petsc_call
 from devito.petsc.iet.type_builder import objs
 from devito.petsc.types import (
-    CallbackShellStruct, CallbackUserStruct, DMCast, MainUserStruct, PetscInt,
-    PetscObjectCast, PointerDM, ProlongCtx, ShellStruct, UserCtxArray
+    CallbackShellStruct, CallbackUserStruct, DMCast, MainUserStruct, PETScGlobalArray,
+    PetscInt, PetscObjectCast, PointerDM, ProlongCtx, ShellStruct, UserCtxArray
 )
 from devito.petsc.types.equation import ZeroRow
 from devito.petsc.types.macros import petsc_func_begin_user
@@ -234,12 +234,17 @@ class BaseCallbackBuilder:
 
         mat_get_dm = petsc_call('MatGetDM', [objs['J'], Byref(dmda)])
 
-        # A single Jacobian writes every owned entry of `Y` through its local
-        # vector, so the result is copied in with INSERT_VALUES (no messages,
-        # and no need to zero `Y`). The blocks of a coupled Jacobian accumulate
-        # into a shared sub-vector and keep ADD_VALUES
-        zero_y_memory = None
+        # The output of an uncoupled Jacobian without constrained BCs is written
+        # straight into the owned part of the global vector `Y`
+        # (see `PETScGlobalArray`), so no local vector or copy is needed for it.
+        # Otherwise, a single Jacobian writes every owned entry of `Y` through
+        # its local vector, so the result is copied in with INSERT_VALUES (no
+        # messages, and no need to zero `Y`). The blocks of a coupled Jacobian
+        # accumulate into a shared sub-vector and keep ADD_VALUES
+        global_y = isinstance(y_matvec, PETScGlobalArray)
+        zero_y_memory = zero_vector(objs['Y']) if global_y else None
         l2g_mode = insert_values if jacobian.zero_memory else add_values
+        yvec = objs['Y'] if global_y else ylocal
 
         dm_get_local_xvec = petsc_call(
             'DMGetLocalVector', [op_dm, Byref(xlocal)]
@@ -253,14 +258,14 @@ class BaseCallbackBuilder:
             op_dm, objs['X'], insert_values, xlocal
         ])
 
-        dm_get_local_yvec = petsc_call(
+        dm_get_local_yvec = None if global_y else petsc_call(
             'DMGetLocalVector', [op_dm, Byref(ylocal)]
         )
 
-        zero_ylocal_memory = zero_vector(ylocal)
+        zero_ylocal_memory = None if global_y else zero_vector(ylocal)
 
         vec_get_array_y = petsc_call(
-            'VecGetArray', [ylocal, Byref(y_matvec._C_symbol)]
+            'VecGetArray', [yvec, Byref(y_matvec._C_symbol)]
         )
 
         vec_get_array_x = petsc_call(
@@ -272,26 +277,26 @@ class BaseCallbackBuilder:
         )
 
         vec_restore_array_y = petsc_call(
-            'VecRestoreArray', [ylocal, Byref(y_matvec._C_symbol)]
+            'VecRestoreArray', [yvec, Byref(y_matvec._C_symbol)]
         )
 
         vec_restore_array_x = petsc_call(
             'VecRestoreArray', [xlocal, Byref(x_matvec._C_symbol)]
         )
 
-        dm_local_to_global_begin = petsc_call('DMLocalToGlobalBegin', [
-            op_dm, ylocal, l2g_mode, objs['Y']
-        ])
+        dm_local_to_global_begin = None if global_y else petsc_call(
+            'DMLocalToGlobalBegin', [op_dm, ylocal, l2g_mode, objs['Y']]
+        )
 
-        dm_local_to_global_end = petsc_call('DMLocalToGlobalEnd', [
-            op_dm, ylocal, l2g_mode, objs['Y']
-        ])
+        dm_local_to_global_end = None if global_y else petsc_call(
+            'DMLocalToGlobalEnd', [op_dm, ylocal, l2g_mode, objs['Y']]
+        )
 
         dm_restore_local_xvec = petsc_call(
             'DMRestoreLocalVector', [op_dm, Byref(xlocal)]
         )
 
-        dm_restore_local_yvec = petsc_call(
+        dm_restore_local_yvec = None if global_y else petsc_call(
             'DMRestoreLocalVector', [op_dm, Byref(ylocal)]
         )
 
@@ -303,13 +308,14 @@ class BaseCallbackBuilder:
         # should be revisited
 
         body = body._rebuild(
-            body=body.body +
-            (vec_restore_array_y,
-             vec_restore_array_x,
-             dm_local_to_global_begin,
-             dm_local_to_global_end,
-             dm_restore_local_xvec,
-             dm_restore_local_yvec)
+            body=body.body + tuple(i for i in (
+                vec_restore_array_y,
+                vec_restore_array_x,
+                dm_local_to_global_begin,
+                dm_local_to_global_end,
+                dm_restore_local_xvec,
+                dm_restore_local_yvec
+            ) if i is not None)
         )
 
         stacks = (
