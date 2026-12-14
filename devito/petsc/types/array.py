@@ -139,6 +139,40 @@ class PETScArray(ArrayBasic, Differentiable):
         return self.subs(mapper)
 
 
+class PETScGlobalArray(PETScArray):
+    """
+    A PETScArray over the part of a PETSc global vector owned by a rank. It has
+    no halo, and its rows have the owned (not ghosted) sizes of the DMDA local
+    info. Used for the output of a Jacobian action, so that the result is written
+    straight into the global vector instead of through a local vector.
+    """
+
+    def __halo_setup__(self, **kwargs):
+        target = kwargs['target']
+        halo = [(0, 0) for _ in target.space_dimensions]
+        return DimensionTuple(*halo, getters=target.space_dimensions)
+
+    @cached_property
+    def _owned_shape(self):
+        return tuple(s for s, d in zip(self.target.shape, self.target.dimensions,
+                                       strict=True) if d.is_Space)
+
+    @cached_property
+    def _shape_with_inhalo(self):
+        return self._owned_shape
+
+    @cached_property
+    def shape_allocated(self):
+        return self._owned_shape
+
+    @property
+    def symbolic_shape(self):
+        field_from_composites = [
+            FieldFromComposite(f'{d.name}m', self.localinfo) for d in self.dimensions]
+        # Reverse it since DMDA is setup backwards to Devito dimensions.
+        return DimensionTuple(*field_from_composites[::-1], getters=self.dimensions)
+
+
 class PetscBundle(Bundle):
     """
     Tensor symbol representing an unrolled vector of PETScArrays.
