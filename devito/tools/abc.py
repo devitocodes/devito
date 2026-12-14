@@ -1,7 +1,5 @@
 from hashlib import sha1
 
-from devito.tools.utils import as_tuple
-
 __all__ = ['Pickable', 'Reconstructable', 'Signer', 'Singleton', 'Stamp', 'Tag']
 
 
@@ -174,8 +172,8 @@ class Pickable(Reconstructable):
 
     __rignored__ = ()
     """
-    Instance attributes omitted from pickling, as a name or tuple of names.
-    E.g., `__rignored__ = '_C_ctype'` discards a process-local cached type.
+    Tuple of instance attribute names omitted from pickling.
+    E.g., `__rignored__ = ('_C_ctype',)` discards a process-local cached type.
     """
 
     @property
@@ -225,11 +223,11 @@ class Pickable(Reconstructable):
     def __reduce_ex__(self, proto):
         ret = object.__reduce_ex__(self, proto)
 
-        if self.__rignored__:
+        ignored = self.__rignored__
+        if ignored:
             state = ret[2] if len(ret) > 2 else None
             if state is None:
                 state = self.__dict__
-            ignored = as_tuple(self.__rignored__)
             state = {k: v for k, v in state.items() if k not in ignored}
             ret = (*ret[:2], state, *ret[3:])
 
