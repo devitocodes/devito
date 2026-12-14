@@ -2,7 +2,7 @@ from devito.petsc.solver_parameters import format_options_prefix, linear_solver_
 from devito.petsc.types import (
     ConstrainBC, Diagonal, DMDALocalInfo, FieldData, InitialGuess, Jacobian,
     LinearSolverMetaData, MixedJacobian, MixedResidual, MultigridMetadata,
-    MultipleFieldData, PETScArray, Residual
+    MultipleFieldData, PETScArray, PETScGlobalArray, Residual
 )
 from devito.petsc.types.equation import EssentialBC
 from devito.petsc.types.nullspace import NullSpace
@@ -233,7 +233,10 @@ class InjectSolve:
             )
         )
         self.time_mapper = generate_time_mapper(exprs)
-        arrays = self.generate_arrays(target)
+        # Without constrained BCs, the owned part of a global vector is a plain
+        # box, so the Jacobian action can write its output `y` straight into it
+        global_y = not self._get_constrain_exprs(exprs)
+        arrays = self.generate_arrays(target, global_y=global_y)
 
         exprs = sorted(exprs, key=lambda e: not isinstance(e, EssentialBC))
 
@@ -285,10 +288,10 @@ class InjectSolve:
             return tuple(e for e in exprs if isinstance(e, EssentialBC))
         return tuple(e for e in exprs if isinstance(e, EssentialBC) and e.constrain)
 
-    def generate_arrays(self, *targets):
+    def generate_arrays(self, *targets, global_y=False):
         return {
             t: {
-                p: PETScArray(
+                p: (PETScGlobalArray if global_y and p == 'y' else PETScArray)(
                     name=f'{p}_{t.name}',
                     target=t,
                     liveness='eager',
