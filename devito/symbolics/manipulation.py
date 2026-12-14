@@ -101,6 +101,7 @@ def _uxreplace_default(expr, rule):
                 args.append(replacement[a])
         changed = True
     else:
+        # Exact type -> type substitution
         changed = expr.__class__ in rule
         if changed:
             cls = rule[expr.__class__]
