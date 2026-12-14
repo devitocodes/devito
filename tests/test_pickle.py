@@ -107,11 +107,14 @@ class TestBasic:
         (ctypes.c_float, '*', 'float *'),
         ('cufftHandle', '', 'cufftHandle'),
         (CustomDtype('float'), '*', 'float*'),
+        (CustomDtype('handle', template=('int',)), '', 'handle<int>'),
     ])
     def test_typed_pointer(self, pickle, dtype_base, stars, expected):
         p = Pointer(name='p', dtype_base=dtype_base, stars=stars,
                     liveness='eager', scope='shared')
         assert p.dtype is p.dtype
+        if isinstance(dtype_base, CustomDtype) and not stars:
+            assert p.dtype is dtype_base
 
         restored = pickle.loads(pickle.dumps(p))
         assert restored.name == p.name
