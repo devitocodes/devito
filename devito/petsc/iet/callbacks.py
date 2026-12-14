@@ -234,7 +234,12 @@ class BaseCallbackBuilder:
 
         mat_get_dm = petsc_call('MatGetDM', [objs['J'], Byref(dmda)])
 
-        zero_y_memory = zero_vector(objs['Y']) if jacobian.zero_memory else None
+        # A single Jacobian writes every owned entry of `Y` through its local
+        # vector, so the result is copied in with INSERT_VALUES (no messages,
+        # and no need to zero `Y`). The blocks of a coupled Jacobian accumulate
+        # into a shared sub-vector and keep ADD_VALUES
+        zero_y_memory = None
+        l2g_mode = insert_values if jacobian.zero_memory else add_values
 
         dm_get_local_xvec = petsc_call(
             'DMGetLocalVector', [op_dm, Byref(xlocal)]
@@ -275,11 +280,11 @@ class BaseCallbackBuilder:
         )
 
         dm_local_to_global_begin = petsc_call('DMLocalToGlobalBegin', [
-            op_dm, ylocal, add_values, objs['Y']
+            op_dm, ylocal, l2g_mode, objs['Y']
         ])
 
         dm_local_to_global_end = petsc_call('DMLocalToGlobalEnd', [
-            op_dm, ylocal, add_values, objs['Y']
+            op_dm, ylocal, l2g_mode, objs['Y']
         ])
 
         dm_restore_local_xvec = petsc_call(
