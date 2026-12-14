@@ -226,7 +226,7 @@ def _(expr):
     # i.e. they are the same type of derivative
     mapper = as_mapper(derivs, lambda i: i._metadata)
     if len(mapper) == len(derivs):
-        return expr
+        return reuse_if_untouched(expr, args)
 
     args = list(others)
     for v in mapper.values():
