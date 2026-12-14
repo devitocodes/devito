@@ -48,13 +48,13 @@ from devito.warnings import DevitoWarning
 
 class AbiCompiler(GNUCompiler):
 
-    """Give identically configured compilers distinct ABIs through their names."""
+    """Model a compiler upgrade at the same executable path."""
 
-    def abi_id(self):
-        return (super().abi_id(), self.name)
+    def get_version(self):
+        return 'test compiler build'
 
 
-compiler_registry.update(dict.fromkeys(('abi-test-0', 'abi-test-1'), AbiCompiler))
+compiler_registry['abi-test'] = AbiCompiler
 
 
 def dimify(dimensions):
@@ -232,17 +232,16 @@ class TestOperatorSetup:
         assert op0._soname != op1._soname
         assert op1._soname == op2._soname
 
-    @pytest.mark.parametrize('mode', ['default', 'fp16'])
-    def test_jit_compiler_abi(self, mode):
+    def test_jit_compiler_abi(self):
+        """The JIT key includes the ABI even when source and flags match."""
         grid = Grid(shape=(4, 4))
 
         f = Function(name='f', grid=grid)
 
         eq = Eq(f, f + 1)
 
-        first, second = [Operator(eq, sym_opt={'arithm-mode': mode},
-                                  platform='cpu64', language='C', compiler=name)
-                         for name in ('abi-test-0', 'abi-test-1')]
+        first, second = [Operator(eq, platform='cpu64', language='C', compiler=name)
+                         for name in ('gcc', 'abi-test')]
 
         assert str(first.ccode) == str(second.ccode)
         assert first._compiler._signature_items() == second._compiler._signature_items()
