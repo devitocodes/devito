@@ -18,10 +18,10 @@ from devito import configuration
 from devito.arch.compiler import AOMPCompiler
 from devito.symbolics.extended_sympy import BitwiseAnd
 from devito.symbolics.inspection import has_integer_args, sympy_dtype
-from devito.symbolics.queries import q_leaf
+from devito.symbolics.queries import q_leaf, q_reciprocal
 from devito.tools import (
     ctypes_to_cstr, ctypes_vector_mapper, dtype_to_ctype, dtypes_vector_mapper,
-    memoized_func
+    memoized_func, split
 )
 from devito.types.basic import AbstractFunction
 
@@ -287,47 +287,42 @@ class BasePrinter(CodePrinter):
         return '%'.join(args)
 
     def _print_Mul(self, expr):
-        """Print reciprocal factors in one denominator, e.g. `a/((b*c)*d)`."""
-        args, neg = [], False
-        # Extract signs without letting SymPy's `_keep_coeff` evaluate the product
+        args, divisors = [], {}
+        neg = False
+
+        # Track divisors by factor since printing may reorder the product
         for a in expr.args:
-            if a.is_Number and a.is_negative:
+            if q_reciprocal(a):
+                base, exp = a.args
+                divisors[a] = base if exp == -1 else sympy.Pow(base, -exp, evaluate=False)
+            elif a.is_Number and a.is_negative:
+                # Extract the sign before SymPy can flatten an unevaluated product
                 a = -a
                 neg = not neg
                 if a == 1:
                     continue
             args.append(a)
+
         args = args or [S.One]
 
-        product = expr.func(*args, evaluate=False) if len(args) > 1 else None
-        if product is None:
+        if len(args) == 1:
             term = self.parenthesize(args[0], precedence(expr))
-        elif product in getattr(self, 'math_macros', ()):
-            # Let SymPy print named constants such as `M_PI_2`
-            term = super()._print_Mul(product)
         else:
-            prec = precedence(product)
-            if self.order in ('old', 'none'):
-                args = sympy.Mul.make_args(product)
+            product = expr.func(*args, evaluate=False)
+
+            if any(a.is_Mul for a in divisors.values()):
+                # Multiplication is left-associative. Only later products
+                # need their own parentheses, e.g. `a/(b*c*(d*e))`.
+                prec = precedence(product)
+                if self.order not in ('old', 'none'):
+                    args = product.as_ordered_factors()
+                den, num = split(args, divisors.__contains__)
+                lhs = '*'.join(self.parenthesize(a, prec) for a in num or [S.One])
+                rhs = '*'.join(self.parenthesize(divisors[a], prec, strict=i == 0)
+                               for i, a in enumerate(den))
+                term = f'{lhs}/({rhs})'
             else:
-                args = product.as_ordered_factors()
-
-            numerator, denominator = [], []
-            for a in args:
-                if a.is_Pow and a.is_commutative and \
-                   a.exp.is_Rational and a.exp.is_negative:
-                    base, exp = a.args
-                    if exp != -1:
-                        base = sympy.Pow(base, -exp, evaluate=False)
-                    denominator.append(self.parenthesize(base, prec))
-                else:
-                    numerator.append(self.parenthesize(a, prec))
-
-            term = '*'.join(numerator) or self._print(S.One)
-            if len(denominator) == 1:
-                term += f'/{denominator[0]}'
-            elif denominator:
-                term += f"/({'*'.join(denominator)})"
+                term = super()._print_Mul(product)
 
         if neg:
             return term[1:] if term.startswith('-') else f'-{term}'
