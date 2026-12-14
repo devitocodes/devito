@@ -232,8 +232,8 @@ class Pointer(LocalObject, sympy.Expr):
         ctype = self.dtype_base
         if is_numpy_dtype(ctype):
             ctype = dtype_to_ctype(ctype)
-        if isinstance(ctype, CustomDtype):
-            # Keep the shared base type unchanged
+        if self.stars and isinstance(ctype, CustomDtype):
+            # Declarations and callable signatures use the full pointer type
             return CustomDtype(ctype.name, ctype.template, ctype.modifier + self.stars)
         for _ in self.stars:
             ctype = POINTER(ctype)
