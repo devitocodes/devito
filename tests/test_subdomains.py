@@ -2436,6 +2436,36 @@ class TestSubDomainArguments:
                            match='Cannot override SubDimension thickness'):
             op.arguments(**{concrete.ltkn.name: 17})
 
+    def test_stale_function(self):
+        """A Function on a SubDomain of a smaller Grid is rejected"""
+        class Interior(SubDomain):
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: x, y: ('middle', 8, 8)}
+
+        def build(shape):
+            grid = Grid(shape=shape)
+            u = TimeFunction(name='u', grid=grid)
+            f = Function(name='f', grid=Interior(grid=grid))
+            f.data[:] = 1
+            return u, f
+
+        u0, f0 = build((16, 32))
+        u1, f1 = build((16, 48))
+
+        op = Operator(Eq(u0.forward, u0 + f0, subdomain=f0.grid),
+                      name='stale_function')
+
+        with pytest.raises(InvalidArgument, match='`f`'):
+            op.apply(time_M=0, u=u1)
+        assert np.all(u1.data == 0)
+
+        op.apply(time_M=0, u=u1, f=f1)
+        assert np.all(u1.data[1, :, 8:-8] == 1)
+        assert np.all(u1.data[1, :, :8] == 0)
+        assert np.all(u1.data[1, :, -8:] == 0)
+
     def test_thickness_overrides(self):
         grid = Grid(shape=(32,))
         x, = grid.dimensions
