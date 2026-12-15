@@ -1,5 +1,4 @@
-from ctypes import POINTER, c_double
-from functools import cached_property
+from ctypes import c_double, c_void_p
 
 import numpy as np
 import sympy
@@ -10,8 +9,7 @@ except ImportError:
     # Moved in 1.13
     from sympy.core.basic import ordering_of_classes
 
-from devito.tools import CustomDtype, Pickable, as_tuple, dtype_to_ctype, frozendict
-from devito.tools.dtypes_lowering import is_numpy_dtype
+from devito.tools import CustomDtype, Pickable, as_tuple, frozendict
 from devito.types import Array, CompositeObject, Indexed, LocalObject, Symbol
 from devito.types.basic import IndexedData
 
@@ -204,40 +202,32 @@ class Hyperplane(tuple):
 class Pointer(LocalObject, sympy.Expr):
 
     """
-    A Pointer is defined by the pointee base type and its indirections.
+    A LocalObject that can be used within arbitrary expressions.
 
-    Unlike plain LocalObjects, Pointers can be used within arbitrary expressions.
-    Their dtype includes indirections so address arithmetic is typed as pointer
-    arithmetic. Pickling reconstructs it from `dtype_base` and `stars`.
+    As in a Cast, any `stars` are printed after the `dtype`.
 
     Examples
     --------
-    `Pointer('p', dtype_base=np.float32, stars='**')` declares `float **p`.
+    `Pointer(name='p', dtype=np.float32, stars='**')` declares `float** p`.
     """
 
-    __rkwargs__ = LocalObject.__rkwargs__ + ('dtype_base', 'stars')
+    __rkwargs__ = LocalObject.__rkwargs__ + ('dtype', 'stars')
 
-    def __init__(self, *args, dtype_base=None, stars='*', **kwargs):
+    def __init__(self, *args, dtype=c_void_p, stars=None, **kwargs):
         super().__init__(*args, **kwargs)
-        if not isinstance(stars, str) or any(i != '*' for i in stars):
-            raise ValueError('`stars` must be a string of zero or more `*` characters')
-        self.dtype_base = dtype_base
-        self.stars = stars
+        self._dtype = dtype
+        self._stars = stars or ''
 
     def _hashable_content(self):
         return super()._hashable_content() + (self.stars,)
 
-    @cached_property
+    @property
     def dtype(self):
-        ctype = self.dtype_base
-        if is_numpy_dtype(ctype):
-            ctype = dtype_to_ctype(ctype)
-        if self.stars and isinstance(ctype, CustomDtype):
-            # Declarations and callable signatures use the full pointer type
-            return CustomDtype(ctype.name, ctype.template, ctype.modifier + self.stars)
-        for _ in self.stars:
-            ctype = POINTER(ctype)
-        return ctype
+        return self._dtype
+
+    @property
+    def stars(self):
+        return self._stars
 
 
 class Indirection(Symbol):

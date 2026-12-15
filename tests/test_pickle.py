@@ -14,7 +14,7 @@ from devito import (
 from devito.data import LEFT
 from devito.finite_differences.tools import centered, direct, left, right, transpose
 from devito.ir import (
-    Backward, Forward, GuardBound, GuardBoundNext, GuardFactor, GuardOverflow
+    Backward, CGen, Forward, GuardBound, GuardBoundNext, GuardFactor, GuardOverflow
 )
 from devito.mpi.halo_scheme import Halo
 from devito.mpi.routines import (
@@ -25,7 +25,7 @@ from devito.symbolics import (
     as_long, indexify, pow_to_mul
 )
 from devito.symbolics.unevaluation import Mod
-from devito.tools import CustomDtype, EnrichedTuple, Pickable, ctypes_to_cstr
+from devito.tools import CustomDtype, EnrichedTuple, Pickable
 from devito.types import (
     Array, ComponentAccess, CustomDimension, DefaultDimension, DeviceID, FIndexed,
     Indirection, Lock, NPThreads, Pointer, PointerArray, PThreadArray, Region, Scalar,
@@ -99,27 +99,26 @@ class TestBasic:
         assert restored.function.dtype == f.dtype
         assert restored._C_ctype == ctype
 
-    @pytest.mark.parametrize('dtype_base,stars,expected', [
-        (None, '*', 'void *'),
-        (np.float32, '*', 'float *'),
-        (np.float32, '**', 'float **'),
-        (np.float32, '***', 'float ***'),
-        (ctypes.c_float, '*', 'float *'),
-        ('cufftHandle', '', 'cufftHandle'),
+    @pytest.mark.parametrize('dtype,stars,expected', [
+        (ctypes.c_void_p, None, 'void *'),
+        (np.float32, '*', 'float*'),
+        (np.float32, '**', 'float**'),
+        (np.float32, '***', 'float***'),
+        (ctypes.c_float, '*', 'float*'),
+        ('cufftHandle', None, 'cufftHandle'),
         (CustomDtype('float'), '*', 'float*'),
-        (CustomDtype('handle', template=('int',)), '', 'handle<int>'),
+        (CustomDtype('float', modifier='*'), None, 'float*'),
+        (CustomDtype('handle', template=('int',)), None, 'handle<int>'),
     ])
-    def test_typed_pointer(self, pickle, dtype_base, stars, expected):
-        p = Pointer(name='p', dtype_base=dtype_base, stars=stars,
+    def test_typed_pointer(self, pickle, dtype, stars, expected):
+        p = Pointer(name='p', dtype=dtype, stars=stars,
                     liveness='eager', scope='shared')
-        assert p.dtype is p.dtype
-        if isinstance(dtype_base, CustomDtype) and not stars:
-            assert p.dtype is dtype_base
+        assert p.dtype is dtype
 
         restored = pickle.loads(pickle.dumps(p))
         assert restored.name == p.name
-        assert restored.dtype_base == dtype_base and restored.stars == stars
-        assert ctypes_to_cstr(restored._C_ctype) == expected
+        assert restored.dtype == dtype and restored.stars == p.stars
+        assert CGen()._gen_value(restored, 2).typename.strip() == expected
         assert restored.liveness == p.liveness and restored.scope == p.scope
 
     def test_constant(self, pickle):
