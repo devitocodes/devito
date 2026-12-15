@@ -1,13 +1,25 @@
 import math
 from functools import cached_property
 
+from devito.data import FULL
 from devito.ir.iet import BlankLine, DummyExpr
 from devito.petsc.iet.nodes import (
     MatShellSetOp, MgPopulateCall, PETScCall, PetscCallback, petsc_call
 )
 from devito.symbolics import (
-    VOID, Byref, FieldFromComposite, FieldFromPointer, IndexedPointer, Null, String
+    VOID, Byref, Cast, FieldFromComposite, FieldFromPointer, IndexedPointer, Null,
+    String
 )
+
+
+def local_array_size(target):
+    """
+    The number of entries in the local array of `target` on this rank (one time
+    level, halo and padding included).
+    """
+    f = target.function
+    return math.prod(Cast(f._C_get_field(FULL, d).size, dtype='PetscInt')
+                     for d in f.dimensions if d.is_Space)
 
 
 def make_core_petsc_calls(objs, comm):
@@ -87,10 +99,7 @@ class BuilderBase:
         field_from_ptr = FieldFromPointer(
             target.function._C_field_data, target.function._C_symbol
         )
-        local_size = math.prod(
-            v for v, dim in zip(target.shape_allocated, target.dimensions, strict=True)
-            if dim.is_Space
-        )
+        local_size = local_array_size(target)
         # TODO: Check - VecCreateSeqWithArray vs VecCreateMPIWithArray
         return petsc_call('VecCreateSeqWithArray',
                           ['PETSC_COMM_SELF', 1, local_size,
@@ -362,10 +371,7 @@ class CoupledBuilderMixin(BuilderBase):
         xlocals = []
         for t in targets:
             target_xloc = sobjs[f'xlocal{t.name}']
-            local_size = math.prod(
-                v for v, dim in zip(t.shape_allocated, t.dimensions, strict=True)
-                if dim.is_Space
-            )
+            local_size = local_array_size(t)
             field_from_ptr = FieldFromPointer(
                 t.function._C_field_data, t.function._C_symbol
             )
