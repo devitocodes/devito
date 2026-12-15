@@ -115,8 +115,8 @@ def test_array_components(dtype):
 
 
 def test_pointer_stars():
-    p = Pointer(name='p', dtype_base=ctypes.c_float)
-    q = Pointer(name='p', dtype_base=ctypes.c_float, stars='**')
+    p = Pointer(name='p', dtype=ctypes.c_float, stars='*')
+    q = Pointer(name='p', dtype=ctypes.c_float, stars='**')
 
     assert p != q
 

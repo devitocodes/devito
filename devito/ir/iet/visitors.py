@@ -343,6 +343,8 @@ class CGen(Visitor):
             strshape = ''.join(f'[{self.ccode(i)}]' for i in obj.symbolic_shape)
         else:
             strtype = self.ccode(obj._C_ctype)
+            if isinstance(obj, Pointer):
+                strtype = f'{strtype}{obj.stars}'
             strshape = ''
             if isinstance(obj, (AbstractFunction, IndexedData)) \
                     and mode >= 1 \
