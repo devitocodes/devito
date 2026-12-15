@@ -1,10 +1,11 @@
 import numpy as np
 import pytest
+from sympy import finite_diff_weights
 
 from conftest import assert_structure, check_array, get_arrays, get_params
 from devito import (
-    Buffer, Coefficient, Eq, Function, Grid, Operator, Substitutions, TimeFunction, cos,
-    sin
+    Buffer, Coefficient, Eq, Function, Grid, Operator, Substitutions, TimeFunction,
+    VectorFunction, cos, sin
 )
 from devito.arch.compiler import OneapiCompiler
 from devito.finite_differences import Weights
@@ -45,6 +46,90 @@ class TestLoopScheduling:
 
 
 class TestSymbolicCoeffs:
+
+    @staticmethod
+    def _weights(op):
+        return [i for i in FindSymbols().visit(op) if isinstance(i, Weights)]
+
+    @pytest.mark.parametrize('deriv,mode,dtype', [
+        ('dx', 'default', np.float32),
+        ('dx', 'fp16', np.float16),
+        ('dxdy', 'default', np.float32)
+    ])
+    def test_weight_precision(self, deriv, mode, dtype):
+        """Round `1/(12*h)` once, even when `h` itself is stored in FP16."""
+        grid = Grid(shape=(11, 11), spacing=(0.3, 0.3), dtype=np.float16)
+
+        u = VectorFunction(name='u', grid=grid, space_order=4)
+        v = VectorFunction(name='v', grid=grid)
+
+        eq = Eq(v, getattr(u, deriv))
+
+        op = Operator(eq, opt=('advanced', {'expand': False}), subs=grid.spacing_map,
+                      sym_opt={'arithm-mode': mode})
+
+        # Equal spacings give the same weights along both axes of u.dxdy
+        weights = self._weights(op)
+        expected = dtype(1 / (12 * float(grid.spacing[0])))
+        assert {w.dtype for w in weights} == {dtype}
+        assert {dtype(w.weights[0]) for w in weights} == {expected}
+
+    def test_mixed_weight_dtypes(self):
+        """Equal symbolic weights still need distinct FP16 and FP32 tables."""
+        grid = Grid(shape=(21,))
+
+        a = Function(name='a', grid=grid, space_order=2, dtype=np.float16)
+        b = Function(name='b', grid=grid, space_order=2, dtype=np.float32)
+        p, q = a.func(name='p'), b.func(name='q')
+
+        eqs = [Eq(p, a.dx), Eq(q, b.dx)]
+
+        op = Operator(eqs, opt=('advanced', {'expand': False}),
+                      sym_opt={'arithm-mode': 'fp16'})
+
+        w0, w1 = self._weights(op)
+        assert w0.weights == w1.weights
+        assert {w0.dtype, w1.dtype} == {np.float16, np.float32}
+
+    @pytest.mark.parametrize('so', [2, 4, 8, 12])
+    def test_half_weights(self, so):
+        """Minimize the constant-field error of a centered second derivative."""
+        grid = Grid(shape=(21,), spacing=(10.,))
+
+        u = Function(name='u', grid=grid, space_order=so, dtype=np.float16)
+        v = Function(name='v', grid=grid, dtype=np.float16)
+
+        eq = Eq(v, u.dx2)
+
+        op = Operator(eq, opt=('advanced', {'expand': False}), subs=grid.spacing_map,
+                      sym_opt={'arithm-mode': 'fp16'})
+
+        w, = self._weights(op)
+        values = np.array(w.weights, dtype=np.float64)
+
+        # Compare with independently rounded coefficients at the same spacing
+        mid = so // 2
+        exact = finite_diff_weights(2, range(-mid, mid+1), 0)[-1][-1]
+        rounded = np.float16(np.array(exact, dtype=np.float64) / grid.spacing[0]**2)
+        np.testing.assert_array_equal(np.delete(values, mid), np.delete(rounded, mid))
+        assert abs(values.sum()) <= abs(rounded.sum(dtype=np.float64))
+        assert values.sum() <= 0
+
+    def test_custom_half_weights(self):
+        """Respect the explicit center even if the coefficients match Taylor's."""
+        grid = Grid(shape=(21,), spacing=(10.,), dtype=np.float16)
+
+        u = Function(name='u', grid=grid, space_order=4)
+        v = Function(name='v', grid=grid)
+
+        coeffs = finite_diff_weights(2, range(-2, 3), 0)[-1][-1]
+        eq = Eq(v, u.dx2(weights=coeffs))
+
+        op = Operator(eq, opt=('advanced', {'expand': False}), subs=grid.spacing_map,
+                      sym_opt={'arithm-mode': 'fp16'})
+
+        w, = self._weights(op)
+        assert float(w.weights[2]) == float(np.float16(-2.5 / 100))
 
     def test_numeric_coeffs(self):
         grid = Grid(shape=(11, 11), extent=(10., 10.))
@@ -141,8 +226,7 @@ class TestSymbolicCoeffs:
 
         assert (op0._profiler._sections['section0'].sops ==
                 op1._profiler._sections['section0'].sops)
-        weights = [i for i in FindSymbols().visit(op1) if isinstance(i, Weights)]
-        w0, w1 = sorted(weights, key=lambda i: i.name)
+        w0, w1 = sorted(self._weights(op1), key=lambda i: i.name)
         assert all(i.args[1] == 1/x.spacing for i in w0.weights)
         assert all(i.args[1] == 1/z.spacing for i in w1.weights)
 
