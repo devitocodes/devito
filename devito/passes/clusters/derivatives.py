@@ -9,7 +9,7 @@ from devito.passes.clusters.fusion import fuse
 from devito.symbolics import (
     BasicWrapperMixin, ListInitializer, reuse_if_untouched, search, uxreplace
 )
-from devito.tools import dtype_len, extract_dtype, infer_dtype, timed_pass
+from devito.tools import dtype_len, extract_dtype, timed_pass
 from devito.types import Eq, Inc, Indexed, Symbol, Temp
 
 __all__ = ['lower_index_derivatives']
@@ -106,19 +106,19 @@ def _(expr, c, ispace, weights, reusables, mapper, **kwargs):
     if not isinstance(expr.function, Weights):
         return expr, []
 
-    # Lower or reuse a previously lowered Weights array
     sregistry = kwargs['sregistry']
     subs_user = kwargs['subs']
 
+    # FP16 and FP32 derivatives can both use (-1/h_x, 1/h_x). Keying on
+    # values alone would let the first derivative choose the dtype for both.
     w0 = expr.function
-    k = tuple(w0.weights)
+    key = (w0.dtype, w0.weights)
     try:
-        w = weights[k]
+        w = weights[key]
     except KeyError:
         name = sregistry.make_name(prefix='w')
-        dtype = infer_dtype([w0.dtype, c.dtype])  # At least np.float32
-        initvalue = tuple(i.subs(subs_user) for i in k)
-        w = weights[k] = w0._rebuild(name=name, dtype=dtype, initvalue=initvalue)
+        initvalue = tuple(i.subs(subs_user) for i in w0.weights)
+        w = weights[key] = w0._rebuild(name=name, initvalue=initvalue)
 
     rebuilt = expr._subs(w0.indexed, w.indexed)
 

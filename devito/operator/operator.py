@@ -80,6 +80,9 @@ class Operator(Callable):
               interpolation strategy used by ``Mul._eval_at`` when projecting a
               multi-factor expression onto a target staggered location. See the
               tutorial at ``examples/userapi/08_staggered_interp.ipynb``.
+            - ``'arithm-mode'`` (``'default'`` | ``'fp16'``): half-precision fields
+              use FP32 finite-difference weights by default. Set this to
+              ``'fp16'`` to use FP16 weights and arithmetic.
         * language : str
             The target language for shared-memory parallelism. Defaults to
             ``configuration['language']``.
@@ -358,7 +361,7 @@ class Operator(Callable):
             * Shift indices for domain alignment.
         """
         expand = kwargs['options'].get('expand', True)
-        interp_mode = kwargs.get('sym_options', {}).get('interp-mode', 'direct')
+        sym_options = kwargs.get('sym_options', {})
 
         # Specialization is performed on unevaluated expressions
         expressions = cls._specialize_dsl(expressions, **kwargs)
@@ -369,8 +372,13 @@ class Operator(Callable):
         # ModuloDimensions
         if not expand:
             expand = lambda d: d.is_Stepping
-        expressions = flatten([i._evaluate(expand=expand, interp_mode=interp_mode)
-                               for i in expressions])
+
+        # Derivatives need known spacings before rounding their coefficients
+        eval_kwargs = dict(expand=expand,
+                           interp_mode=sym_options.get('interp-mode', 'direct'),
+                           arithm_mode=sym_options.get('arithm-mode', 'default'),
+                           spacing_map=frozendict(kwargs.get('subs', {})))
+        expressions = flatten([i._evaluate(**eval_kwargs) for i in expressions])
 
         # Scalarize the tensor equations, if any
         expressions = [j for i in expressions for j in i._flatten]
