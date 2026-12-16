@@ -307,10 +307,16 @@ def _evaluate_weights(weights, dtype, spacing, arithm_mode, spacing_map):
     Rounding `1/h` to FP16 before dividing by 12 gives `0.277587890625`.
     Rounding `1/(12*h)` only at the end gives `0.27783203125`.
 
-    A derivative should vanish on a constant field. For the five-point second
-    derivative at spacing 10, independently rounding each coefficient to FP16
-    gives a sum of +1.14e-5. This can amplify a constant field over repeated
-    updates. Computing the center from the rounded pairs gives -3.81e-6.
+    A derivative should vanish on a constant field, so the weights of a
+    symmetric stencil `[a, b, c, b, a]` should sum to zero. For a generated
+    stencil, Devito rounds `a` and `b` to FP16 first, then computes
+    `c = -2*(a + b)` from the rounded values and rounds `c` once. If the
+    user supplies the same weights, Devito rounds `c` as given.
+
+    For the five-point second derivative at spacing 10, independently
+    rounding each coefficient to FP16 gives a sum of +1.14e-5. This can
+    amplify a constant field over repeated updates. Computing the center
+    from the rounded pairs gives -3.81e-6.
     """
     values = [sympify(w) for w in weights]
 
