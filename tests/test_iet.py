@@ -29,7 +29,7 @@ from devito.symbolics import (
 from devito.symbolics.extended_dtypes import c_complex
 from devito.tools import CustomDtype, as_tuple, dtype_to_ctype
 from devito.types import (
-    Array, Bundle, CustomDimension, LocalObject, Pointer, Symbol, Temp
+    Array, Bundle, CustomDimension, LocalObject, Object, Pointer, Symbol, Temp
 )
 from devito.types.misc import FunctionMap
 
@@ -615,8 +615,7 @@ def test_const_pointer_parameter():
 @pytest.mark.parametrize('local', [False, True])
 @pytest.mark.parametrize('collision', [False, True])
 def test_graph_parameters(local, collision):
-    x, y, a, b, c, d, p = [Symbol(name=n) for n in ('x', 'y', 'a', 'b',
-                                                 'c', 'd', 'p')]
+    x, y, a, b, c, d, p = [Symbol(name=n) for n in 'xyabcdp']
     inner = Callable('inner', Call('external', (x, y)), 'void', parameters=(x, y))
     calls = [Call('inner', (a + 1, b)),
              Call('inner', (p if collision else b, a + 2))]
@@ -651,6 +650,22 @@ def test_graph_parameters(local, collision):
     ]
     assert graph.root.parameters == ((c, d) if local else (c, d, p))
     assert [i.arguments for i in FindNodes(Call).visit(graph.root)] == expected
+
+
+def test_entry_local_parameters():
+    class LocalHandle(Object):
+        is_LocalType = True
+
+    handle = LocalHandle('handle', c_void_p)
+    other = Object('other', c_void_p)
+    helper = Callable('helper', Call('use', (handle, other)), 'void')
+    graph = Graph(EntryFunction('entry', Call('helper'), 'void'))
+    graph.efuncs[helper.name] = helper
+
+    graph.apply(lambda iet: (iet, {}))
+
+    assert graph.efuncs['helper'].parameters == (handle, other)
+    assert graph.root.parameters == (other,)
 
 
 @pytest.mark.parametrize('ftype', [EntryFunction, DeviceFunction])

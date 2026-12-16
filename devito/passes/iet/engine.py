@@ -763,9 +763,11 @@ def _update_args_efunc(root, efuncs, dag):
     if isinstance(root, ThreadCallable):
         return efuncs
 
+    is_entry = isinstance(root, EntryFunction)
+
     # The parameters/arguments lists may have changed since a pass may have:
     # 1) introduced a new symbol
-    new_params = derive_parameters(root)
+    new_params = derive_parameters(root, drop_locals=is_entry)
 
     # 2) defined a symbol for which no definition was available yet (e.g.
     # via a malloc, or a Dereference)
@@ -795,7 +797,7 @@ def _update_args_efunc(root, efuncs, dag):
     # bind the same symbol to a different parameter.
     new_params = [a for a in new_params if a not in root.parameters]
 
-    if isinstance(root, EntryFunction):
+    if is_entry:
         # Temporaries (e.g., Arrays) *cannot* be arguments of an EntryFunction.
         # These remain for now undefined inside `root`.
         new_params = [a for a in new_params if isinstance(a, ArgProvider)]
