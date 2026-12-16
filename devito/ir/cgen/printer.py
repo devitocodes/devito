@@ -311,8 +311,9 @@ class BasePrinter(CodePrinter):
             product = expr.func(*args, evaluate=False)
 
             if any(a.is_Mul for a in divisors.values()):
-                # Multiplication is left-associative. Only later products
-                # need their own parentheses, e.g. `a/(b*c*(d*e))`.
+                # After pow_to_mul, SymPy wraps h*h twice in `a/((h*h))`.
+                # Since multiplication is left-associative, only later products
+                # need parentheses inside the denominator, e.g. `a/(h*h*(k*k))`.
                 prec = precedence(product)
                 if self.order not in ('old', 'none'):
                     args = product.as_ordered_factors()
