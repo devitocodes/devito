@@ -606,6 +606,16 @@ class TestArithmetic:
         op.apply()
         assert np.all(u.data[:] == 3)
 
+    @pytest.mark.parametrize('operation, expected', [(Eq, 3), (Inc, 6)])
+    def test_self_assignment(self, operation, expected):
+        grid = Grid(shape=(4, 4))
+        f = Function(name='f', grid=grid)
+        f.data[:] = 3
+
+        op = Operator(operation(f, f))
+        op.apply()
+        assert np.all(f.data == expected)
+
     def test_sparsefunction_inject(self):
         """
         Test injection of a SparseFunction into a Function
@@ -2127,6 +2137,42 @@ class TestLoopScheduling:
 
         # Would raise if a position temporary were left behind in another loop
         Operator(eqns).cfunction  # noqa B018
+
+    def test_self_assignment_between_updates(self):
+        """A self-assignment must not split a backward sweep along y."""
+        grid = Grid((4, 4))
+        x, y = grid.dimensions
+        u = Function(name='u', grid=grid)
+        v = Function(name='v', grid=grid)
+        w = Function(name='w', dimensions=(x,), shape=grid.shape[:1])
+
+        op = Operator([Eq(v, u), Eq(w, w), Eq(u[x, y - 1], u + 1)], opt='noop')
+        tree, = retrieve_iteration_tree(op)
+        assert tree.inner.direction is Backward
+
+        op.apply(y_m=1)
+        assert np.all(v.data[:, 1:] == [2, 1, 0])
+
+    def test_zero_gradient_update(self):
+        """Substitution can turn an update into a self-assignment."""
+        grid = Grid((4, 4))
+        u = TimeFunction(name='u', grid=grid, time_order=1, save=Buffer(1))
+        image = Function(name='image', grid=grid)
+        image_vs = Function(name='image_vs', grid=grid)
+
+        grad_mu_up = Constant(name='grad_mu_up')
+        eqns = [Eq(image, image + u),
+                Eq(image_vs, image_vs + grad_mu_up*u),
+                Eq(u.backward, u + 1)]
+        op = Operator(eqns, subs={grad_mu_up: 0})
+
+        tree, = retrieve_iteration_tree(op)
+        assert tree[0].direction is Backward
+        assert image_vs not in op.writes
+
+        u.data[:] = 1
+        op.apply(time_m=1, time_M=3)
+        assert np.all(image.data == 6)
 
     def test_scheduling_with_free_dims(self):
         """Tests loop scheduling in presence of free dimensions."""

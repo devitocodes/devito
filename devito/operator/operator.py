@@ -385,7 +385,13 @@ class Operator(Callable):
         # in particular uniqueness across expressions is ensured
         expressions = concretize_subdims(expressions, **kwargs)
 
-        processed = [LoweredEq(i) for i in expressions]
+        # Create the actual LoweredEqs, which form the key ingredient for the
+        # subsequent lowering into Clusters
+        expressions = [LoweredEq(i) for i in expressions]
+
+        # Discard redundant expressions, which if anything would only complicate
+        # the lowering
+        processed = [e for e in expressions if not e.is_self_assignment]
 
         return processed
 
