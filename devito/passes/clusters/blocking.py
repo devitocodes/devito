@@ -11,8 +11,8 @@ from devito.ir.support import (
 from devito.passes import is_on_device
 from devito.symbolics import search, uxreplace, xreplace_indices
 from devito.tools import (
-    UnboundedMultiTuple, UnboundTuple, as_mapper, as_tuple, filter_ordered, flatten,
-    is_integer
+    Pass, UnboundedMultiTuple, UnboundTuple, as_mapper, as_tuple, filter_ordered,
+    flatten, is_integer
 )
 from devito.types import BlockDimension
 
@@ -530,6 +530,7 @@ class BlockSizeGenerator:
             else:
                 self.umt_reduce = UnboundTuple(*par_tile.default, 1)
 
+    @Pass(name='schedule_par_tile')
     def schedule(self, dims, clusters):
         unbound = False
 

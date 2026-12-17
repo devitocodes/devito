@@ -2,6 +2,7 @@
 
 from devito.logger import warning
 from devito.types.dense import TimeFunction
+from devito.tools import Pass as Pass
 from devito.tools import as_tuple, is_integer
 
 
