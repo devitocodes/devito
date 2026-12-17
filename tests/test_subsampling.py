@@ -1238,6 +1238,25 @@ class TestMPI:
         expected = glob[1::factor, ::factor][g.local_indices]
         assert np.array_equal(np.asarray(g.data), expected)
 
+    @pytest.mark.parallel(mode=[2])
+    def test_shared_mpi_parameters(self, mode):
+        """Halo exchanges on a Grid and its SubGrid share the MPI arguments."""
+        grid = Grid(shape=(18, 18))
+        x, y = grid.dimensions
+        u = Function(name='u', grid=grid, space_order=2)
+        g = Function(name='g', grid=SubGrid(grid, factor=2), space_order=2)
+
+        op = Operator([Eq(u, x + y), Eq(g, g + u[x + 1, y + 1])])
+
+        names = [p.name for p in op.parameters]
+        assert names.count('comm') == names.count('nb') == 1
+
+        op.apply()
+
+        points = np.arange(1, 18, 2)
+        expected = points[:, None] + points[None, :]
+        assert np.array_equal(np.asarray(g.data), expected[g.local_indices])
+
     @pytest.mark.parallel(mode=[2, 4])
     def test_bounds_partition_the_subgrid(self, mode):
         """
@@ -1278,6 +1297,8 @@ class TestMPI:
         assert sub.root is grid.root
         assert sub.distributor.nprocs == grid.distributor.nprocs
         assert sub.distributor.topology == grid.distributor.topology
+        assert sub.distributor._obj_comm is grid.distributor._obj_comm
+        assert sub.distributor._obj_neighborhood is grid.distributor._obj_neighborhood
 
     @pytest.mark.parallel(mode=[2, 4])
     def test_time_subsampling(self, mode):

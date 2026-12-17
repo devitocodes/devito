@@ -567,6 +567,14 @@ class SubGridDistributor(Distributor):
         """The parent distributor of this SubGridDistributor."""
         return self._parent
 
+    @property
+    def _obj_comm(self):
+        return self.parent._obj_comm
+
+    @property
+    def _obj_neighborhood(self):
+        return self.parent._obj_neighborhood
+
 
 class SubDistributor(DenseDistributor):
 
@@ -787,6 +795,10 @@ class SubDistributor(DenseDistributor):
                 ret[i] = self.comm.Get_cart_rank(neighbor)
 
         return ret
+
+    @property
+    def _obj_comm(self):
+        return self.parent._obj_comm
 
     @cached_property
     def _obj_neighborhood(self):
