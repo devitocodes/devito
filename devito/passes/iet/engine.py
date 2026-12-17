@@ -353,7 +353,9 @@ def reuse_compounds(efuncs, sregistry=None):
 
         base = abstract_compound(v[0], sregistry)
 
-        subs.update({i: base._rebuild(name=i.name) for i in v})
+        # Arrays sharing a struct type may have different extents, e.g. the
+        # SharedData arrays of two independent thread pools
+        subs.update({i: base._rebuild(name=i.name, dimensions=i.dimensions) for i in v})
 
     # Replace all occurrences in the form of FieldFrom{Composite,Pointer}
     mapper = {}
