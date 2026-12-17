@@ -1,8 +1,9 @@
 from collections.abc import Iterable
+from functools import partial
 from itertools import groupby
 
 from devito.ir.support import IterationSpace, null_ispace
-from devito.tools import cached_hash, flatten, timed_pass
+from devito.tools import Pass, cached_hash, flatten, timed_pass
 
 __all__ = ['Queue', 'cluster_pass']
 
@@ -140,28 +141,10 @@ class Prefix(IterationSpace):
                      self.guards, self.properties, self.syncs))
 
 
-class cluster_pass:
+class cluster_pass(Pass):
 
-    def __new__(cls, *args, mode='dense'):
-        if args:
-            if len(args) == 1:
-                func, = args
-            elif len(args) == 2:
-                func, mode = args
-            else:
-                raise ValueError(
-                    f"Either 1 or 2 arguments permitted, {len(args)} provided"
-                )
-            obj = object.__new__(cls)
-            obj.__init__(func, mode)
-            return obj
-        else:
-            def wrapper(func):
-                return cluster_pass(func, mode)
-            return wrapper
-
-    def __init__(self, func, mode='dense'):
-        self.func = func
+    def __init__(self, func, mode='dense', *, name=None):
+        super().__init__(func, name=name)
 
         if mode == 'dense':
             self.cond = lambda c: (c.is_dense or not c.is_sparse) and not c.is_wild
@@ -171,21 +154,16 @@ class cluster_pass:
             self.cond = lambda c: True
 
     def __call__(self, *args, **kwargs):
+        func = self.callback
         if timed_pass.is_enabled():
-            maybe_timed = lambda *_args: \
-                timed_pass(self.func, self.func.__name__)(*_args, **kwargs)
+            func = timed_pass(func, self.name)
+
+        if isinstance(args[0], Iterable):
+            clusters, *args = args
         else:
-            maybe_timed = lambda *_args: self.func(*_args, **kwargs)
-        args = list(args)
-        maybe_clusters = args.pop(0)
-        if isinstance(maybe_clusters, Iterable):
-            # Instance method
-            processed = [maybe_timed(c, *args) if self.cond(c) else c
-                         for c in maybe_clusters]
-        else:
-            # Pure function
-            self = maybe_clusters
-            clusters = args.pop(0)
-            processed = [maybe_timed(self, c, *args) if self.cond(c) else c
-                         for c in clusters]
+            owner, clusters, *args = args
+            func = partial(func, owner)
+
+        processed = [func(c, *args, **kwargs) if self.cond(c) else c
+                     for c in clusters]
         return flatten(processed)
