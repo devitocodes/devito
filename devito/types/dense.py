@@ -13,7 +13,7 @@ from devito.data import (
 )
 from devito.data.allocators import DataReference
 from devito.deprecations import deprecations
-from devito.exceptions import InvalidArgument
+from devito.exceptions import InvalidArgument, mpi_raise
 from devito.finite_differences import Differentiable, generate_fd_shortcuts
 from devito.finite_differences.interpolation import interp_mapper
 from devito.finite_differences.tools import fd_weights_registry
@@ -961,6 +961,28 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
         for i, s in zip(self.dimensions, data.shape, strict=True):
             i._arg_check(args, s, intervals[i])
 
+        # A SubDomain's iteration space grows with a Grid replaced at runtime, so data
+        # defined on it must still be large enough to avoid out-of-bounds accesses
+        if not any(i.is_Sub for i in self.dimensions):
+            return
+
+        error = None
+        for i, s, h in zip(self.dimensions, data.shape, self._size_halo,
+                           strict=True):
+            if not i.is_Sub:
+                continue
+
+            extent = i._arg_extent(args)
+            size = s - h.left - h.right
+            if extent > size:
+                error = (f"Runtime value of `{self.name}` spans {size} points along "
+                         f"`{i}`, fewer than the {extent} it iterates over. Perhaps "
+                         "it was defined on another Grid?")
+                break
+
+        comm = args.comm if args.options['mpi'] else None
+        mpi_raise(error, InvalidArgument, comm=comm)
+
     def _arg_finalize(self, args, alias=None):
         key = alias or self
         return {key.name: self._C_make_dataobj(alias=key, **args)}
@@ -1278,10 +1300,6 @@ class Function(DiscreteFunction):
         return shape
 
     def __halo_setup__(self, **kwargs):
-        if self._distributor and self._distributor.loc_empty:
-            # No need to assign a halo on a completely empty rank
-            return DimensionTuple(*[(0, 0) for i in self.dimensions],
-                                  getters=self.dimensions)
         halo = kwargs.get('halo')
         if halo is not None:
             if isinstance(halo, DimensionTuple):
