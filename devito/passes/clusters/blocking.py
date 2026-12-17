@@ -8,11 +8,11 @@ from devito.ir.support import (
     AFFINE, PARALLEL, PARALLEL_IF_ATOMIC, PARALLEL_IF_PVT, SKEWABLE, TILABLE, Interval,
     IntervalGroup, IterationSpace, Scope
 )
-from devito.passes import is_on_device
+from devito.passes import Pass, is_on_device
 from devito.symbolics import search, uxreplace, xreplace_indices
 from devito.tools import (
-    Pass, UnboundedMultiTuple, UnboundTuple, as_mapper, as_tuple, filter_ordered,
-    flatten, is_integer
+    UnboundedMultiTuple, UnboundTuple, as_mapper, as_tuple, filter_ordered, flatten,
+    is_integer
 )
 from devito.types import BlockDimension
 

@@ -13,10 +13,10 @@ from devito.ir.iet import (
 from devito.ir.support import SymbolRegistry
 from devito.mpi.distributed import MPINeighborhood
 from devito.mpi.routines import Gather, HaloUpdate, HaloWait, MPIMsg, Scatter
-from devito.passes import needs_transfer
+from devito.passes import Pass, needs_transfer
 from devito.symbolics import FieldFromComposite, FieldFromPointer, IndexedPointer, search
 from devito.tools import (
-    DAG, Pass, as_hashable, as_tuple, filter_ordered, memoized_func, natural_sort_key,
+    DAG, as_hashable, as_tuple, filter_ordered, memoized_func, natural_sort_key,
     sorted_priority, timed_pass
 )
 from devito.types import (
