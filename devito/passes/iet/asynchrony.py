@@ -5,10 +5,9 @@ from functools import singledispatch
 import cgen as c
 
 from devito.ir import (
-    AsyncCall, AsyncCallable, BlankLine, BusyWait, BusyWaitCall, Call, Callable,
-    Conditional, DummyEq, DummyExpr, EntryFunction, FindNodes, FindSymbols, Increment,
-    Iteration, List, PointerCast, Return, ThreadCallable, Transformer, While,
-    make_callable, maybe_alias
+    AsyncCall, AsyncCallable, BlankLine, BusyWait, BusyWaitCall, Call, Conditional,
+    DummyEq, DummyExpr, EntryFunction, FindNodes, FindSymbols, Increment, Iteration, List,
+    PointerCast, Return, ThreadCallable, Transformer, While, make_callable, maybe_alias
 )
 from devito.passes.iet.definitions import DataManager
 from devito.passes.iet.engine import iet_pass
@@ -210,9 +209,7 @@ def _(iet, key=None, tracker=None, sregistry=None, **kwargs):
             tbase + d, Null, Call(iet.name, [], is_indirect=True), sbase
         ))
     ])
-    body = callback(body)
-    parameters = sdata.cfields + (sdata, threads)
-    init = Callable(name, body, 'void', parameters, 'static')
+    init = make_callable(name, callback(body))
 
     # Create an efunc to shutdown the pthreads
     name = sregistry.make_name(prefix='shutdown')

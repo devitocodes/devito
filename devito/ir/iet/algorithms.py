@@ -19,8 +19,8 @@ def iet_build(stree):
     queues = OrderedDict()
     for i in stree.visit():
         if i == stree:
-            # We hit this handle at the very end of the visit
-            return List(body=queues.pop(i))
+            # The root may be empty if all equations were eliminated.
+            return List(body=queues.pop(i, []))
 
         elif i.is_Exprs:
             exprs = []

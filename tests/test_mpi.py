@@ -393,6 +393,9 @@ class TestSubDistributor:
         md = MyDomain(grid=grid)
         d = md.distributor
 
+        assert d._obj_comm is d.parent._obj_comm
+        assert d._obj_neighborhood is not d.parent._obj_neighborhood
+
         for dec, pdec, sdi, sh in zip(
             d.decomposition,
             d.parent.decomposition,

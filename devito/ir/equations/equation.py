@@ -93,6 +93,10 @@ class IREq(sympy.Eq, Pickable):
     def is_Increment(self):
         return self.operation is OpInc
 
+    @property
+    def is_self_assignment(self):
+        return self.operation is None and self.lhs == self.rhs
+
     @cached_property
     def writes(self):
         from devito.symbolics.queries import q_routine

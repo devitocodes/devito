@@ -6,29 +6,30 @@ import pytest
 import sympy
 
 from devito import (  # noqa
-    Dimension, Eq, Function, Grid, Operator, TimeFunction, switchconfig
+    Dimension, Eq, Function, Grid, Operator, SubDimension, TimeFunction, switchconfig
 )
 from devito.data import FULL
 from devito.ir import IMask, SymbolRegistry
 from devito.ir.iet import (
-    Call, Callable, CGen, Conditional, Definition, Dereference, DeviceCall, DummyExpr,
-    ElementalFunction, FindApplications, FindNodes, FindSymbols, Iteration, KernelLaunch,
-    Lambda, List, Switch, Transformer, Uxreplace, filter_iterations, make_callable,
-    make_efunc, retrieve_iteration_tree
+    Call, Callable, CGen, Conditional, Definition, Dereference, DeviceCall,
+    DeviceFunction, DummyExpr, ElementalFunction, EntryFunction, FindApplications,
+    FindNodes, FindSymbols, Iteration, KernelLaunch, Lambda, List, Switch, Transformer,
+    Uxreplace, filter_iterations, make_callable, make_efunc, retrieve_iteration_tree
 )
 from devito.ir.iet.visitors import sorted_efuncs
 from devito.ir.support import GuardExpr
 from devito.passes.iet.engine import Graph, reuse_efuncs
 from devito.passes.iet.languages.C import CDataManager
+from devito.passes.iet.misc import abridge_dim_names
 from devito.passes.iet.parpragma import PragmaTransfer
 from devito.symbolics import (
-    FLOAT, Byref, Class, FieldFromComposite, InlineIf, ListInitializer, Macro, SizeOf,
-    String
+    FLOAT, Byref, Class, FieldFromComposite, IndexedPointer, InlineIf, ListInitializer,
+    Macro, SizeOf, String
 )
 from devito.symbolics.extended_dtypes import c_complex
 from devito.tools import CustomDtype, as_tuple, dtype_to_ctype
 from devito.types import (
-    Array, Bundle, CustomDimension, LocalObject, Pointer, Symbol, Temp
+    Array, Bundle, CustomDimension, LocalObject, Object, Pointer, Symbol, Temp
 )
 from devito.types.misc import FunctionMap
 
@@ -486,17 +487,20 @@ void foo(struct dataobj *restrict u_vec, float *restrict u)
 }"""
 
 
-def test_call_retobj_indexed():
+@pytest.mark.parametrize('pointer', [False, True])
+def test_call_retobj_indexed(pointer):
     grid = Grid(shape=(10, 10))
 
     u = Function(name='u', grid=grid)
     v = Function(name='v', grid=grid)
 
-    call = Call('foo', [u], retobj=v.indexify())
+    retobj = IndexedPointer(v.indexed, grid.dimensions) if pointer else v.indexify()
+    call = Call('foo', [u], retobj=retobj)
 
     assert str(call) == "v[x][y] = foo(u_vec);"
 
     assert not call.defines
+    assert set(grid.dimensions).issubset(call.expr_symbols)
 
 
 def test_call_lambda_transform():
@@ -596,6 +600,115 @@ def test_codegen_quality0():
     assert len(foo.parameters) == 3
     assert len(foo1.parameters) == 1
     assert foo1.parameters[0] is a
+
+
+def test_const_pointer_parameter():
+    class ConstPointer(Symbol):
+        _C_modifier = ' const'
+
+    p = ConstPointer(name='p', dtype=POINTER(dtype_to_ctype(np.float32)))
+    foo = Callable('foo', Call('external', (p,)), 'void', parameters=(p,))
+
+    assert 'void foo(float * const p)' in str(foo)
+
+
+@pytest.mark.parametrize('local', [False, True])
+@pytest.mark.parametrize('collision', [False, True])
+def test_graph_parameters(local, collision):
+    x, y, a, b, c, d, p = [Symbol(name=n) for n in 'xyabcdp']
+    inner = Callable('inner', Call('external', (x, y)), 'void', parameters=(x, y))
+    calls = [Call('inner', (a + 1, b)),
+             Call('inner', (p if collision else b, a + 2))]
+    body = [DummyExpr(p, a + b, init=True), *calls] if local else calls
+    middle = Callable('middle', body, 'void', parameters=(a, b))
+    root = Callable('root', [Call('middle', (c + 1, d)),
+                             Call('middle', (d, c + 2))],
+                    'void', parameters=(c, d))
+    graph = Graph(root)
+    graph.efuncs.update({i.name: i for i in (middle, inner)})
+
+    def transform(iet):
+        if iet.name != 'inner':
+            return iet, {}
+        return iet._rebuild(body=Call('external', (x, p))), {}
+
+    graph.apply(transform)
+
+    assert graph.efuncs['inner'].parameters == (x, p)
+    middle = graph.efuncs['middle']
+    if local:
+        assert middle.parameters == (a, b)
+        expected = [(c + 1, d), (d, c + 2)]
+    elif collision:
+        assert middle.parameters == (a, p)
+        expected = [(c + 1, p), (d, p)]
+    else:
+        assert middle.parameters == (a, b, p)
+        expected = [(c + 1, d, p), (d, c + 2, p)]
+    assert [i.arguments for i in FindNodes(Call).visit(middle)] == [
+        (a + 1, p), (p if collision else b, p)
+    ]
+    assert graph.root.parameters == ((c, d) if local else (c, d, p))
+    assert [i.arguments for i in FindNodes(Call).visit(graph.root)] == expected
+
+
+def test_graph_argument_bindings():
+    x, y, a, b, p, q = [Symbol(name=n) for n in 'xyabpq']
+    inner = Callable('inner', Call('external', (x, y)), 'void', parameters=(x, y))
+    calls = [Call('inner', (a, b)), Call('inner', (p, a))]
+    graph = Graph(make_callable('root', calls))
+    graph.efuncs[inner.name] = inner
+
+    def transform(iet):
+        if iet.name != 'inner':
+            return iet, {}
+        return iet._rebuild(body=Call('external', (x, p, q))), {'args': {p: x + y}}
+
+    graph.apply(transform)
+
+    # Only the new parameter `p` is bound to an expression. The second Call
+    # already passes `p` for `x` and must keep doing so.
+    assert graph.efuncs['inner'].parameters == (x, p, q)
+    assert [i.arguments for i in FindNodes(Call).visit(graph.root)] == [
+        (a, a + b, q), (p, p + a, q)
+    ]
+
+
+def test_entry_local_parameters():
+    class LocalHandle(Object):
+        is_LocalType = True
+
+    handle = LocalHandle('handle', c_void_p)
+    other = Object('other', c_void_p)
+    helper = Callable('helper', Call('use', (handle, other)), 'void')
+    graph = Graph(EntryFunction('entry', Call('helper'), 'void'))
+    graph.efuncs[helper.name] = helper
+
+    graph.apply(lambda iet: (iet, {}))
+
+    assert graph.efuncs['helper'].parameters == (handle, other)
+    assert graph.root.parameters == (other,)
+
+
+@pytest.mark.parametrize('ftype', [EntryFunction, DeviceFunction])
+@pytest.mark.parametrize('pointer', [False, True])
+@pytest.mark.parametrize('clash', [False, True])
+def test_abridge_pointer_dimensions(ftype, pointer, clash):
+    x = Dimension(name='x')
+    xi = SubDimension.left(name='xi', parent=x, thickness=4)
+    a = Array(name='a', dimensions=(x,), shape=(16,))
+    index = xi + x if clash else xi
+    access = IndexedPointer(a, index) if pointer else a[index]
+    loop = Iteration(DummyExpr(access, access + 1), xi,
+                     (xi.symbolic_min, xi.symbolic_max, 1))
+    body = Iteration(loop, x, (0, 15, 1)) if clash else loop
+    foo = ftype('foo', body, 'void', parameters=(a,))
+
+    foo = abridge_dim_names(foo)
+
+    inner = FindNodes(Iteration).visit(foo)[-1]
+    assert inner.dim.name == ('xi' if clash else 'x')
+    assert inner.limits == loop.limits
 
 
 @pytest.mark.parametrize('copy_symbols', [False, True])

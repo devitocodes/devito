@@ -14,15 +14,17 @@ from devito.ir.support import SymbolRegistry
 from devito.mpi.distributed import MPINeighborhood
 from devito.mpi.routines import Gather, HaloUpdate, HaloWait, MPIMsg, Scatter
 from devito.passes import needs_transfer
-from devito.symbolics import FieldFromComposite, FieldFromPointer, IndexedPointer, search
+from devito.symbolics import (
+    FieldFromComposite, FieldFromPointer, IndexedPointer, search, uxreplace
+)
 from devito.tools import (
     DAG, as_hashable, as_tuple, filter_ordered, memoized_func, natural_sort_key,
     sorted_priority, timed_pass
 )
 from devito.types import (
     Array, Auto, Bundle, ComponentAccess, CompositeObject, FunctionMap, IncrDimension,
-    Indirection, ModuloDimension, NPThreads, NThreadsBase, Pointer, SharedData, Symbol,
-    Temp, ThreadArray, Wildcard
+    IndexedData, Indirection, ModuloDimension, NPThreads, NThreadsBase, Pointer,
+    SharedData, Symbol, Temp, ThreadArray, Wildcard
 )
 from devito.types.args import ArgProvider
 from devito.types.dense import DiscreteFunction
@@ -130,10 +132,18 @@ class Graph(Byproduct):
 
     def apply(self, func, **kwargs):
         """
-        Apply ``func`` to all nodes in the Graph.
+        Apply `func` to all nodes in the Graph, from callees to callers.
+        For each Callable, `func` returns the transformed Callable and a
+        dictionary of metadata.
 
         Callable parameters and Call arguments are reconciled before the graph
         walk, after each changed node, and after the pass has completed.
+
+        By default, each Call passes a newly introduced parameter as is.
+        The optional `args` entry in the metadata maps new parameters to
+        expressions in the original parameters. When using `args`, `func`
+        should leave the original parameter list intact so that each Call
+        can substitute its own arguments, including those about to be dropped.
         """
         _update_args(self)
 
@@ -166,7 +176,7 @@ class Graph(Byproduct):
             efuncs[i] = efunc
             efuncs.update(dict([(i.name, i) for i in new_efuncs]))
 
-            efuncs = _update_args_efunc(efunc, efuncs, dag)
+            efuncs = _update_args_efunc(efunc, efuncs, dag, metadata.get('args'))
 
         # Minimize code size
         if len(efuncs) > len(self.efuncs):
@@ -343,7 +353,9 @@ def reuse_compounds(efuncs, sregistry=None):
 
         base = abstract_compound(v[0], sregistry)
 
-        subs.update({i: base._rebuild(name=i.name) for i in v})
+        # Arrays sharing a struct type may have different extents, e.g. the
+        # SharedData arrays of two independent thread pools
+        subs.update({i: base._rebuild(name=i.name, dimensions=i.dimensions) for i in v})
 
     # Replace all occurrences in the form of FieldFrom{Composite,Pointer}
     mapper = {}
@@ -729,7 +741,7 @@ def _(i, mapper, sregistry):
     mapper[i] = i._rebuild(name=sregistry.make_name(prefix='nthreads'))
 
 
-def _update_args_efunc(root, efuncs, dag):
+def _update_args_efunc(root, efuncs, dag, args=None):
     """
     Re-derive the parameters of `root` and apply the changes in cascade through
     the `efuncs`.
@@ -759,13 +771,21 @@ def _update_args_efunc(root, efuncs, dag):
     That is, no definition for `z` available, then it would be reconstructed as:
 
         foo(..., z) : root(x, z)
+
+    If the pass returns the metadata `{'args': {z: x + y}}` for `root`,
+    each Call computes `z` from its original arguments. E.g.,
+
+        root(a, b) -> root(a, a + b)
+        root(c, d) -> root(c, c + d)
     """
     if isinstance(root, ThreadCallable):
         return efuncs
 
+    is_entry = isinstance(root, EntryFunction)
+
     # The parameters/arguments lists may have changed since a pass may have:
     # 1) introduced a new symbol
-    new_params = derive_parameters(root)
+    new_params = derive_parameters(root, drop_locals=is_entry)
 
     # 2) defined a symbol for which no definition was available yet (e.g.
     # via a malloc, or a Dereference)
@@ -781,7 +801,8 @@ def _update_args_efunc(root, efuncs, dag):
     # 4) removed a function that was previously necessary
     functions = FindSymbols('symbolics').visit(root.body)
     drop_params.extend(a for a in root.parameters
-                       if a.is_AbstractFunction and a not in functions)
+                       if (a.is_AbstractFunction or isinstance(a, IndexedData))
+                       and a.function not in functions)
 
     # Must record the index, not the param itself, since a param may be
     # bound to whatever arg, possibly a generic SymPy expr
@@ -790,33 +811,32 @@ def _update_args_efunc(root, efuncs, dag):
     if not (new_params or drop_params):
         return efuncs
 
+    # Decide additions from the signature, since an existing Call argument may
+    # bind the same symbol to a different parameter.
+    new_params = [a for a in new_params if a not in root.parameters]
+
+    if is_entry:
+        # Temporaries (e.g., Arrays) *cannot* be arguments of an EntryFunction.
+        # These remain for now undefined inside `root`.
+        new_params = [a for a in new_params if isinstance(a, ArgProvider)]
+
     # Create the new parameters and arguments lists
+    def _filter(v, argmap=None):
+        if argmap:
+            bindings = dict(zip(root.parameters, v, strict=True))
+            new_args = [uxreplace(argmap[p], bindings) if p in argmap else p
+                        for p in new_params]
+        else:
+            new_args = new_params
 
-    def _filter(v, efunc=None):
-        processed = [a for i, a in enumerate(v) if i not in drop_params]
-
-        for a in new_params:
-            if a in processed:
-                # A child efunc trying to add a symbol already added by a
-                # sibling efunc
-                continue
-
-            if isinstance(efunc, EntryFunction) and not isinstance(a, ArgProvider):
-                # Temporaries (e.g., Arrays) *cannot* be arguments of an
-                # EntryFunction. So if we end up here, `a` remains for
-                # now undefined inside `efunc`
-                continue
-
-            processed.append(a)
-
-        return processed
+        return [a for i, a in enumerate(v) if i not in drop_params] + new_args
 
     efuncs = dict(efuncs)
-    efuncs[root.name] = root._rebuild(parameters=_filter(root.parameters, root))
+    efuncs[root.name] = root._rebuild(parameters=_filter(root.parameters))
 
     # Update all call sites to use the new signature
     for n in dag.downstream(root.name):
-        mapper = {c: c._rebuild(arguments=_filter(c.arguments))
+        mapper = {c: c._rebuild(arguments=_filter(c.arguments, args))
                   for c in FindNodes(Call).visit(efuncs[n])
                   if c.name == root.name}
         if not mapper:

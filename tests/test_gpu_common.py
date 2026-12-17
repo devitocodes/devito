@@ -18,7 +18,9 @@ from devito.ir import (
     retrieve_iteration_tree
 )
 from devito.passes.iet.languages.openmp import OmpIteration
-from devito.types import DeviceID, DeviceRM, Lock, NPThreads, PThreadArray, Symbol
+from devito.types import (
+    DeviceID, DeviceRM, Lock, NPThreads, PThreadArray, SharedData, Symbol
+)
 
 pytestmark = skipif(['nodevice'], whole_module=True)
 
@@ -1175,6 +1177,14 @@ class TestStreaming:
         assert len(threads) == 2
         assert threads[0].size.size == async_degree
         assert threads[1].size.size == async_degree
+
+        # Both pools reuse the initializer, each with its own thread count
+        inits = [i for i in FindNodes(Call).visit(op1) if i.name == 'init_sdata0']
+        for init, pool in zip(inits, threads, strict=True):
+            sdata, = [i for i in init.arguments if isinstance(i, SharedData)]
+            count, = [i for i in init.arguments if isinstance(i, NPThreads)]
+            assert count == pool.size == sdata.size
+
         symbols = FindSymbols().visit(op2)
         assert len([i for i in symbols if isinstance(i, Lock)]) == 1 + 1
         threads = [i for i in symbols if isinstance(i, PThreadArray)]
@@ -1191,13 +1201,13 @@ class TestStreaming:
 
         # Check output
         op0.apply(time_M=nt-1)
-        for op in [op1, op2]:
+        for op, kwargs in [(op1, {'npthreads1': 2}), (op2, {})]:
             u1 = TimeFunction(name='u', grid=grid, time_order=2)
             v1 = TimeFunction(name='v', grid=grid, time_order=2)
             usave1 = TimeFunction(name='usave', grid=grid, save=nt)
             vsave1 = TimeFunction(name='vsave', grid=grid, save=nt)
 
-            op.apply(time_M=nt-1, u=u1, v=v1, usave=usave1, vsave=vsave1)
+            op.apply(time_M=nt-1, u=u1, v=v1, usave=usave1, vsave=vsave1, **kwargs)
 
             assert np.all(u.data == u1.data)
             assert np.all(v.data == v1.data)
