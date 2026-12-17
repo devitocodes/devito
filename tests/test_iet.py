@@ -652,6 +652,28 @@ def test_graph_parameters(local, collision):
     assert [i.arguments for i in FindNodes(Call).visit(graph.root)] == expected
 
 
+def test_graph_argument_bindings():
+    x, y, a, b, p, q = [Symbol(name=n) for n in 'xyabpq']
+    inner = Callable('inner', Call('external', (x, y)), 'void', parameters=(x, y))
+    calls = [Call('inner', (a, b)), Call('inner', (p, a))]
+    graph = Graph(make_callable('root', calls))
+    graph.efuncs[inner.name] = inner
+
+    def transform(iet):
+        if iet.name != 'inner':
+            return iet, {}
+        return iet._rebuild(body=Call('external', (x, p, q))), {'args': {p: x + y}}
+
+    graph.apply(transform)
+
+    # Only the new parameter `p` is bound to an expression. The second Call
+    # already passes `p` for `x` and must keep doing so.
+    assert graph.efuncs['inner'].parameters == (x, p, q)
+    assert [i.arguments for i in FindNodes(Call).visit(graph.root)] == [
+        (a, a + b, q), (p, p + a, q)
+    ]
+
+
 def test_entry_local_parameters():
     class LocalHandle(Object):
         is_LocalType = True

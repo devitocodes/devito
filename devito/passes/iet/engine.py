@@ -14,7 +14,9 @@ from devito.ir.support import SymbolRegistry
 from devito.mpi.distributed import MPINeighborhood
 from devito.mpi.routines import Gather, HaloUpdate, HaloWait, MPIMsg, Scatter
 from devito.passes import needs_transfer
-from devito.symbolics import FieldFromComposite, FieldFromPointer, IndexedPointer, search
+from devito.symbolics import (
+    FieldFromComposite, FieldFromPointer, IndexedPointer, search, uxreplace
+)
 from devito.tools import (
     DAG, as_hashable, as_tuple, filter_ordered, memoized_func, natural_sort_key,
     sorted_priority, timed_pass
@@ -130,10 +132,18 @@ class Graph(Byproduct):
 
     def apply(self, func, **kwargs):
         """
-        Apply ``func`` to all nodes in the Graph.
+        Apply `func` to all nodes in the Graph, from callees to callers.
+        For each Callable, `func` returns the transformed Callable and a
+        dictionary of metadata.
 
         Callable parameters and Call arguments are reconciled before the graph
         walk, after each changed node, and after the pass has completed.
+
+        By default, each Call passes a newly introduced parameter as is.
+        The optional `args` entry in the metadata maps new parameters to
+        expressions in the original parameters. When using `args`, `func`
+        should leave the original parameter list intact so that each Call
+        can substitute its own arguments, including those about to be dropped.
         """
         _update_args(self)
 
@@ -166,7 +176,7 @@ class Graph(Byproduct):
             efuncs[i] = efunc
             efuncs.update(dict([(i.name, i) for i in new_efuncs]))
 
-            efuncs = _update_args_efunc(efunc, efuncs, dag)
+            efuncs = _update_args_efunc(efunc, efuncs, dag, metadata.get('args'))
 
         # Minimize code size
         if len(efuncs) > len(self.efuncs):
@@ -729,7 +739,7 @@ def _(i, mapper, sregistry):
     mapper[i] = i._rebuild(name=sregistry.make_name(prefix='nthreads'))
 
 
-def _update_args_efunc(root, efuncs, dag):
+def _update_args_efunc(root, efuncs, dag, args=None):
     """
     Re-derive the parameters of `root` and apply the changes in cascade through
     the `efuncs`.
@@ -759,6 +769,12 @@ def _update_args_efunc(root, efuncs, dag):
     That is, no definition for `z` available, then it would be reconstructed as:
 
         foo(..., z) : root(x, z)
+
+    If the pass returns the metadata `{'args': {z: x + y}}` for `root`,
+    each Call computes `z` from its original arguments. E.g.,
+
+        root(a, b) -> root(a, a + b)
+        root(c, d) -> root(c, c + d)
     """
     if isinstance(root, ThreadCallable):
         return efuncs
@@ -803,15 +819,22 @@ def _update_args_efunc(root, efuncs, dag):
         new_params = [a for a in new_params if isinstance(a, ArgProvider)]
 
     # Create the new parameters and arguments lists
-    def _filter(v):
-        return [a for i, a in enumerate(v) if i not in drop_params] + new_params
+    def _filter(v, argmap=None):
+        if argmap:
+            bindings = dict(zip(root.parameters, v, strict=True))
+            new_args = [uxreplace(argmap[p], bindings) if p in argmap else p
+                        for p in new_params]
+        else:
+            new_args = new_params
+
+        return [a for i, a in enumerate(v) if i not in drop_params] + new_args
 
     efuncs = dict(efuncs)
     efuncs[root.name] = root._rebuild(parameters=_filter(root.parameters))
 
     # Update all call sites to use the new signature
     for n in dag.downstream(root.name):
-        mapper = {c: c._rebuild(arguments=_filter(c.arguments))
+        mapper = {c: c._rebuild(arguments=_filter(c.arguments, args))
                   for c in FindNodes(Call).visit(efuncs[n])
                   if c.name == root.name}
         if not mapper:
