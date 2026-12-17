@@ -3,7 +3,7 @@ from contextvars import ContextVar
 from functools import partial, update_wrapper, wraps
 from types import MethodType
 
-from devito.tools.timing import timed_pass
+from devito.tools import timed_pass
 
 __all__ = ['Pass']
 
@@ -23,6 +23,7 @@ class Pass:
 
     Use as a decorator on a function or method. A pass that dispatches over
     multiple IR nodes can resolve `self.callback` once before its traversal.
+    See :meth:`observe` for an example of tracking a pass during compilation.
     """
 
     _observers = ContextVar('pass_observers', default=None)
@@ -59,17 +60,20 @@ class Pass:
 
         Examples
         --------
-        Count calls to a pass without retaining any IR objects.
+        Count the equations in each Cluster before and after common
+        subexpression elimination (CSE). Here CSE introduces one temporary
+        for the shared expression `u**2`.
 
-        >>> calls = []
-        >>> @Pass
-        ... def transform(value):
-        ...     return value + 1
-        >>> with Pass.observe({'transform': (calls.append, None)}):
-        ...     transform(2)
-        3
-        >>> calls
-        [2]
+        >>> from devito import Eq, Function, Grid, Operator, cos, sin
+        >>> from devito.passes import Pass
+        >>> def pre(cluster, *args, **kwargs):
+        ...     return len(cluster.exprs)
+        >>> def post(result, before, cluster, *args, **kwargs):
+        ...     print(f'{before} -> {len(result.exprs)}')
+        >>> u = Function(name='u', grid=Grid(shape=(8,)))
+        >>> with Pass.observe({'cse': (pre, post)}):
+        ...     op = Operator(Eq(u, sin(u**2) + cos(u**2)), opt='cse')
+        1 -> 2
         """
         previous = cls._observers.get() or {}
         token = cls._observers.set({**previous, **callbacks})

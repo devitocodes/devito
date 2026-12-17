@@ -3,7 +3,8 @@ from functools import partial
 from itertools import groupby
 
 from devito.ir.support import IterationSpace, null_ispace
-from devito.tools import Pass, cached_hash, flatten, timed_pass
+from devito.passes.base import Pass
+from devito.tools import cached_hash, flatten, timed_pass
 
 __all__ = ['Queue', 'cluster_pass']
 
