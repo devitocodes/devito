@@ -967,7 +967,7 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
             return
 
         error = None
-        for i, s, h in zip(self.dimensions, data.shape, self._size_nodomain,
+        for i, s, h in zip(self.dimensions, data.shape, self._size_halo,
                            strict=True):
             if not i.is_Sub:
                 continue
