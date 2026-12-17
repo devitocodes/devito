@@ -1,3 +1,4 @@
+from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial, update_wrapper, wraps
@@ -5,7 +6,7 @@ from types import MethodType
 
 from devito.tools import timed_pass
 
-__all__ = ['Pass']
+__all__ = ['Pass', 'step']
 
 
 def _pass_name(func):
@@ -16,13 +17,14 @@ def _pass_name(func):
     return getattr(func, '__name__', None)
 
 
-class Pass:
+class Pass(ABC):
 
     """
-    An observable compiler transformation.
+    Common base for observable compiler passes and their steps.
 
-    Use as a decorator on a function or method. A pass that dispatches over
-    multiple IR nodes can resolve `self.callback` once before its traversal.
+    Use a decorator such as `@cluster_pass` or `@iet_pass` for traversal.
+    Mark an individual helper called within that pass with `@step`.
+    A step adds no timing entry of its own.
     See :meth:`observe` for an example of tracking a pass during compilation.
     """
 
@@ -34,6 +36,8 @@ class Pass:
         return super().__new__(cls)
 
     def __init__(self, func, *, name=None):
+        if isinstance(func, Pass):
+            raise TypeError("Cannot stack pass decorators on the same function")
         update_wrapper(self, func, updated=())
         self.func = func
         self.name = name or _pass_name(func)
@@ -41,14 +45,15 @@ class Pass:
     def __get__(self, obj, objtype=None):
         return self if obj is None else MethodType(self, obj)
 
+    @abstractmethod
     def __call__(self, *args, **kwargs):
-        return self.callback(*args, **kwargs)
+        """Apply the transformation, resolving `self.callback` once per traversal."""
 
     @classmethod
     @contextmanager
     def observe(cls, callbacks):
         """
-        Observe passes within the current context, keyed by pass name.
+        Observe passes and steps within the current context, keyed by name.
 
         Each value is a pair of optional callbacks. `pre(*args, **kwargs)`
         can snapshot mutable inputs. After a successful call, the observer
@@ -107,3 +112,16 @@ class Pass:
             return result
 
         return observed
+
+
+class step(Pass):
+
+    """
+    Observe one invocation of a helper within a compiler pass.
+
+    The caller controls traversal and timing. For example, a pass can call
+    a step once per group of Clusters and observe each result separately.
+    """
+
+    def __call__(self, *args, **kwargs):
+        return self.callback(*args, **kwargs)

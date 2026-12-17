@@ -13,7 +13,7 @@ from devito.ir.iet import (
 from devito.ir.support import SymbolRegistry
 from devito.mpi.distributed import MPINeighborhood
 from devito.mpi.routines import Gather, HaloUpdate, HaloWait, MPIMsg, Scatter
-from devito.passes import Pass, needs_transfer
+from devito.passes import Pass, needs_transfer, step
 from devito.symbolics import FieldFromComposite, FieldFromPointer, IndexedPointer, search
 from devito.tools import (
     DAG, as_hashable, as_tuple, filter_ordered, memoized_func, natural_sort_key,
@@ -442,7 +442,7 @@ def abstract_component_accesses(efuncs):
     return processed
 
 
-@Pass
+@step
 def reuse_efuncs(root, efuncs, sregistry=None):
     """
     Generalise `efuncs` so that syntactically identical Callables may be dropped,

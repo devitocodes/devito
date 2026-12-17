@@ -3,14 +3,14 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from devito.ir import cluster_pass
-from devito.passes import Pass, iet_pass, iet_visit
+from devito.passes import Pass, iet_pass, iet_visit, step
 from devito.tools import timed_pass, timed_region
 
 
 def test_observe_pass():
     calls = []
 
-    @Pass
+    @step
     def append(items, *, value):
         items.append(value)
         return len(items)
@@ -34,7 +34,7 @@ def test_observe_pass():
 def test_observer_scope():
     calls = []
 
-    @Pass(name='change')
+    @step(name='change')
     def run(i):
         if i < 0:
             raise ValueError
@@ -56,6 +56,40 @@ def test_observer_scope():
         run(3)
     run(4)
     assert calls == [('after', 1), ('before', 3)]
+
+
+def test_nested_step():
+    calls = []
+
+    @step
+    def increment(value):
+        return value + 1
+
+    @cluster_pass(mode='all')
+    def transform(c):
+        return increment(c)
+
+    def before(c):
+        calls.append(('before', c))
+
+    def after(result, state, c):
+        calls.append(('after', result))
+
+    observers = {'transform': (before, after), 'increment': (calls.append, None)}
+    with timed_region('build') as region, Pass.observe(observers):
+        assert transform([1, 2]) == [2, 3]
+
+    assert calls == [('before', 1), 1, ('after', 2), ('before', 2), 2, ('after', 3)]
+    assert set(region.timings['transform']) == {'total'}
+
+
+def test_stacked_decorators():
+    @cluster_pass
+    def transform(c):
+        return c
+
+    with pytest.raises(TypeError, match='Cannot stack'):
+        step(transform)
 
 
 def test_dynamic_pass():
