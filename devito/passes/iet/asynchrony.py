@@ -5,10 +5,9 @@ from functools import singledispatch
 import cgen as c
 
 from devito.ir import (
-    AsyncCall, AsyncCallable, BlankLine, BusyWait, BusyWaitCall, Call,
-    Conditional, DummyEq, DummyExpr, EntryFunction, FindNodes, FindSymbols, Increment,
-    Iteration, List, PointerCast, Return, ThreadCallable, Transformer, While,
-    make_callable, maybe_alias
+    AsyncCall, AsyncCallable, BlankLine, BusyWait, BusyWaitCall, Call, Conditional,
+    DummyEq, DummyExpr, EntryFunction, FindNodes, FindSymbols, Increment, Iteration, List,
+    PointerCast, Return, ThreadCallable, Transformer, While, make_callable, maybe_alias
 )
 from devito.passes.iet.definitions import DataManager
 from devito.passes.iet.engine import iet_pass
