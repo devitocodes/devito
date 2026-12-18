@@ -473,7 +473,9 @@ def test_lowered_sign_identity():
 def test_lowered_reciprocal_product():
     h, k = [dSymbol(i, dtype=np.float32) for i in ('h', 'k')]
 
+    assert ccode(unevaluate(pow_to_mul(1/h**2))) == '1.0F/(h*h)'
     assert ccode(unevaluate(pow_to_mul(-2.0/h**2))) == '-2.0F/(h*h)'
+    assert ccode(unevaluate(pow_to_mul(-2.0/(h*k**2)))) == '-2.0F/(h*(k*k))'
     assert ccode(unevaluate(pow_to_mul(-2.0/(h**2*k**2)))) == '-2.0F/(h*h*(k*k))'
 
 

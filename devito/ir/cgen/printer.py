@@ -310,15 +310,18 @@ class BasePrinter(CodePrinter):
         else:
             product = expr.func(*args, evaluate=False)
 
+            # After pow_to_mul, _print_Pow emits `1.0F/(h*h)`. For a scaled
+            # reciprocal, SymPy's _print_Mul handles the division itself and
+            # adds a second pair of parentheses, giving `-2.0F/((h*h))`.
             if any(a.is_Mul for a in divisors.values()):
-                # After pow_to_mul, SymPy wraps h*h twice in `a/((h*h))`.
-                # Since multiplication is left-associative, only later products
-                # need parentheses inside the denominator, e.g. `a/(h*h*(k*k))`.
                 prec = precedence(product)
                 if self.order not in ('old', 'none'):
                     args = product.as_ordered_factors()
                 den, num = split(args, divisors.__contains__)
                 lhs = '*'.join(self.parenthesize(a, prec) for a in num or [S.One])
+
+                # A product in first position needs no extra parentheses.
+                # In `h*(k*k)`, dropping them would multiply h by k first.
                 rhs = '*'.join(self.parenthesize(divisors[a], prec, strict=i == 0)
                                for i, a in enumerate(den))
                 term = f'{lhs}/({rhs})'

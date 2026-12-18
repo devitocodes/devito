@@ -91,10 +91,10 @@ class TestSymbolicCoeffs:
         assert w0.weights == w1.weights
         assert {w0.dtype, w1.dtype} == {np.float16, np.float32}
 
-    @pytest.mark.parametrize('so', [2, 4, 8, 12])
-    def test_half_weights(self, so):
-        """Minimize the constant-field error of a centered second derivative."""
-        grid = Grid(shape=(21,), spacing=(10.,))
+    @pytest.mark.parametrize('so,h', [(2, 10.), (4, 3.), (4, 10.), (8, 10.), (12, 10.)])
+    def test_half_weights(self, so, h):
+        """Minimize the absolute sum of the stored weights for fixed FP16 pairs."""
+        grid = Grid(shape=(21,), spacing=(h,))
 
         u = Function(name='u', grid=grid, space_order=so, dtype=np.float16)
         v = Function(name='v', grid=grid, dtype=np.float16)
@@ -111,9 +111,12 @@ class TestSymbolicCoeffs:
         mid = so // 2
         exact = finite_diff_weights(2, range(-mid, mid+1), 0)[-1][-1]
         rounded = np.float16(np.array(exact, dtype=np.float64) / grid.spacing[0]**2)
-        np.testing.assert_array_equal(np.delete(values, mid), np.delete(rounded, mid))
+        outer = np.delete(values, mid)
+        np.testing.assert_array_equal(outer, np.delete(rounded, mid))
+
+        # For the five-point stencil the residual is positive at h=3 and negative at h=10
+        assert values[mid] == np.float16(-outer.sum())
         assert abs(values.sum()) <= abs(rounded.sum(dtype=np.float64))
-        assert values.sum() <= 0
 
     def test_custom_half_weights(self):
         """Respect the explicit center even if the coefficients match Taylor's."""
