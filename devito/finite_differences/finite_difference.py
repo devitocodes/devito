@@ -307,11 +307,11 @@ def _evaluate_weights(weights, dtype, spacing, arithm_mode, spacing_map):
     Rounding `1/h` to FP16 before dividing by 12 gives `0.277587890625`.
     Rounding `1/(12*h)` only at the end gives `0.27783203125`.
 
-    A derivative should vanish on a constant field, so the weights of a
-    symmetric stencil `[a, b, c, b, a]` should sum to zero. For a generated
-    stencil, Devito rounds `a` and `b` to FP16 first, then computes
-    `c = -2*(a + b)` from the rounded values and rounds `c` once. If the
-    user supplies the same weights, Devito rounds `c` as given.
+    A derivative should vanish on a constant field. For a generated stencil
+    `[a, b, c, b, a]`, Devito first rounds `a` and `b` to FP16. The center
+    that would make the sum zero, `-2*(a + b)`, may lie between two FP16
+    values. Choosing the nearest one minimizes the absolute sum for those
+    fixed pairs. If the user supplies the weights, Devito rounds `c` as given.
 
     For the five-point second derivative at spacing 10, independently
     rounding each coefficient to FP16 gives a sum of +1.14e-5. This can
@@ -342,10 +342,12 @@ def _evaluate_weights(weights, dtype, spacing, arithm_mode, spacing_map):
 
     # Explicit and registered coefficients retain their supplied center
     if isinstance(weights, TaylorWeights) and weights.has_dependent_center:
-        # Sum the stored pairs exactly before rounding the center once
         left = np.asarray(values[:len(values)//2], dtype=np.float16)
-        center = np.clip(-2 * left.sum(dtype=np.float64), -limit, limit)
-        rounded = [*left, np.float16(center), *reversed(left)]
+
+        # The nearest FP16 center can still leave a residual of either sign
+        target = -2 * left.sum(dtype=np.float64)
+        center = np.float16(np.clip(target, -limit, limit))
+        rounded = [*left, center, *reversed(left)]
     else:
         rounded = np.asarray(values, dtype=np.float16)
 
