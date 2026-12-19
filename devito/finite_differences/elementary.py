@@ -89,16 +89,28 @@ def root(x):
     return diffify(sympy.root(x))
 
 
-class Min(sympy.Min, Evaluable):
+class MinMaxMixin:
+
+    """
+    Behavior shared by `Min` and `Max`.
+    """
+
+    @classmethod
+    def _is_connected(cls, x, y):
+        # SymPy returns its own `Min`/`Max`, which it then compares against `cls`
+        connection = super()._is_connected(x, y)
+        return cls if connection is cls.__sympy_class__ else connection
 
     def _evaluate(self, **kwargs):
         return self.func(*self._evaluate_args(**kwargs), evaluate=False)
 
 
-class Max(sympy.Max, Evaluable):
+class Min(MinMaxMixin, sympy.Min, Evaluable):
+    __sympy_class__ = sympy.Min
 
-    def _evaluate(self, **kwargs):
-        return self.func(*self._evaluate_args(**kwargs), evaluate=False)
+
+class Max(MinMaxMixin, sympy.Max, Evaluable):
+    __sympy_class__ = sympy.Max
 
 
 def Id(x):

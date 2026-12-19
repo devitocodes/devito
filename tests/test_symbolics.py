@@ -1,5 +1,6 @@
 import pickle
 from ctypes import c_uint64, c_void_p
+from itertools import permutations
 
 import numpy as np
 import pytest
@@ -1478,6 +1479,46 @@ class TestUxreplace:
         reference.apply()
         candidate.apply()
         assert np.allclose(out.data, ref.data)
+
+
+@pytest.mark.parametrize('func, values, expected', [
+    (Max, (3, 8), 8),
+    (Max, (0, 8), 8),
+    (Max, (-3, 0), 0),
+    (Max, (-3, 0, 2, 8), 8),
+    (Max, (1.5, 2.5), 2.5),
+    (Min, (3, 8), 3),
+    (Min, (0, 8), 0),
+    (Min, (-3, 0), -3),
+    (Min, (-3, 0, 2, 8), -3),
+    (Min, (1.5, 2.5), 1.5),
+])
+def test_minmax_numbers(func, values, expected):
+    """Min/Max of numbers is the smallest/largest one, whatever the order."""
+    for args in permutations(values):
+        assert func(*args) == expected
+
+
+def test_minmax_mixed():
+    """Only the numbers are compared when there also are symbolic arguments."""
+    x = Dimension(name='x')
+
+    assert Max(x, 3, 8) == Max(x, 8)
+    assert Min(x, 3, 8) == Min(x, 3)
+    assert isinstance(Max(x, 3, 8), Max)
+    assert isinstance(Min(x, 3, 8), Min)
+
+
+def test_minmax_numbers_operator():
+    """The generated code uses the correct Min/Max of two numbers."""
+    grid = Grid(shape=(4,))
+    f = Function(name='f', grid=grid)
+    g = Function(name='g', grid=grid)
+
+    Operator([Eq(f, Max(3, 8)), Eq(g, Min(3, 8))]).apply()
+
+    assert np.all(f.data == 8)
+    assert np.all(g.data == 3)
 
 
 def test_minmax():
