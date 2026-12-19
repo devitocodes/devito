@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 import sympy
 
-from devito import NODE, Differentiable, Eq, Function, Grid, Operator, TimeDimension
+from devito import (
+    NODE, Differentiable, Eq, Function, Grid, Operator, TimeDimension, clear_cache
+)
 from devito.finite_differences.differentiable import (
     Add, EvalDerivative, Mul, Pow, SafeInv, deep_priority, diffify, highest_priority,
     interp_for_fd
@@ -686,6 +688,26 @@ class TestSymmetricPlacement:
         # vx.dx and vy.dy both land on the node, so does their sum
         direct, symmetric = self._both(Eq(g, c * (vx.dx + vy.dy)))
         assert direct == symmetric
+
+    def test_location_compared_by_value(self):
+        """
+        A Function indexed at the same location as the target, but whose index was
+        built before the cache was cleared, needs no interpolation along it.
+        """
+        grid = Grid((11, 11))
+        x, y = grid.dimensions
+        norm = Function(name='norm', grid=grid, dimensions=(y,), shape=(11,),
+                        space_order=4, staggered=y)
+        clear_cache()
+        g = Function(name='g', grid=grid, space_order=4, staggered=NODE)
+        u = Function(name='u', grid=grid, space_order=4, staggered=(x, y))
+        v = Function(name='v', grid=grid, space_order=4, staggered=(x, y))
+        assert norm.indices_ref[y] is not u.indices_ref[y]
+        normed = Eq(g, norm*u*v, interp_mode='symmetric').evaluate.rhs
+        plain = Eq(g, u*v, interp_mode='symmetric').evaluate.rhs
+        # The product is averaged along x as well
+        points = lambda expr: expr.find(lambda a: getattr(a, 'function', None) is u)
+        assert len(points(normed)) == len(points(plain)) == 4
 
     def test_degenerate_interpolation_of_a_sum(self):
         """
