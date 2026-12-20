@@ -1587,10 +1587,28 @@ class BlockDimension(AbstractIncrDimension):
 
     """
     Dimension symbol for lowering TILABLE Dimensions.
+
+    Parameters
+    ----------
+    default_step : int, optional, default=16
+        The block size when none is given at run time.
+    *args, **kwargs
+        As for AbstractIncrDimension.
     """
 
     is_Block = True
     is_PerfKnob = True
+
+    __rkwargs__ = AbstractIncrDimension.__rkwargs__ + ('default_step',)
+
+    def __init_finalize__(self, *args, default_step=16, **kwargs):
+        super().__init_finalize__(*args, **kwargs)
+        self._default_step = default_step
+
+    @property
+    def default_step(self):
+        """The block size when none is given at run time."""
+        return self._default_step
 
     def _rebuild_hierarchy(self, callback=None, step=None):
         if self._depth != 2:
@@ -1630,7 +1648,7 @@ class BlockDimension(AbstractIncrDimension):
 
     def _arg_defaults(self, **kwargs):
         try:
-            return {self.step.name: 16}
+            return {self.step.name: self.default_step}
         except AttributeError:
             # `step` not a Symbol
             return {}
@@ -1651,12 +1669,12 @@ class BlockDimension(AbstractIncrDimension):
         else:
             # TODO": Check the args for space order and apply heuristics (e.g.,
             # `2*space_order`?) for even better block sizes
-            value = self._arg_defaults()[name]
-            if value <= args[self.root.max_name] - args[self.root.min_name] + 1:
-                return {name: value}
-            else:
-                # Avoid OOB (will end up here only in case of tiny iteration spaces)
-                return {name: 1}
+            size = args[self.root.max_name] - args[self.root.min_name] + 1
+            for value in (self._arg_defaults()[name], 16):
+                if value <= size:
+                    return {name: value}
+            # Avoid OOB (will end up here only in case of tiny iteration spaces)
+            return {name: 1}
 
     def _arg_check(self, args, *_args, **kwargs):
         try:

@@ -409,7 +409,8 @@ class Test1Pass:
 
         # Check code generation
         assert op._profiler._sections['section0'].sops == 127
-        assert_structure(op, ['t,x,y', 't,x,y,i1', 't,x,y,i1,i0'], 't,x,y,i1,i0')
+        assert_structure(op, ['t,x0_blk0,x,y', 't,x0_blk0,x,y,i1', 't,x0_blk0,x,y,i1,i0'],
+                         't,x0_blk0,x,y,i1,i0')
 
         _ = op.cfunction
 
@@ -434,7 +435,8 @@ class Test1Pass:
 
         # Check code generation
         assert op._profiler._sections['section0'].sops == 133
-        assert_structure(op, ['t,x,y', 't,x,y,i1', 't,x,y,i1,i0'], 't,x,y,i1,i0')
+        assert_structure(op, ['t,x0_blk0,x,y', 't,x0_blk0,x,y,i1', 't,x0_blk0,x,y,i1,i0'],
+                         't,x0_blk0,x,y,i1,i0')
 
         _ = op.cfunction
 

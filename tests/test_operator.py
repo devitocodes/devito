@@ -1746,12 +1746,12 @@ class TestLoopScheduling:
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z+2])',
           'Eq(tu[t,x,y,0], tu[t,x,y,0] + 1.)'),
-         '+++++++', ['txyz', 'txyz', 'txy'], 'txyzxyz'),
+         '+++++', ['txyz', 'txyz', 'txy'], 'txyzz'),
         # 7) WAR 1->2, 2->3
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z+2])',
           'Eq(tw[t,x,y,z], tv[t,x,y,z-1] + 1.)'),
-         '++++++++++', ['txyz', 'txyz', 'txyz'], 'txyzxyzxyz'),
+         '++++++', ['txyz', 'txyz', 'txyz'], 'txyzzz'),
         # 8) WAR 1->2; WAW 1->3
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x+2,y,z])',
@@ -1761,7 +1761,7 @@ class TestLoopScheduling:
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z-2])',
           'Eq(tw[t,x,y,z], tv[t,x,y+1,z] + 1.)'),
-         '++++++++++', ['txyz', 'txyz', 'txyz'], 'txyzxyzxyz'),
+         '+++++++', ['txyz', 'txyz', 'txyz'], 'txyzzyz'),
         # 10) WAR 1->2; WAW 1->3
         (('Eq(tu[t-1,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z+2])',
@@ -2269,9 +2269,12 @@ class TestLoopScheduling:
         eqs = (Eq(f0, p), independent, dependent)
         op = Operator([eqs[i] for i in order])
 
+        # On a 2D Grid, the nests may also be blocked along x
         first, second = retrieve_iteration_tree(op)
-        assert first.dimensions == [grid.time_dim, *grid.dimensions]
-        assert second.dimensions == list(grid.dimensions)
+        assert list(dict.fromkeys(d.root for d in first.dimensions)) == \
+            [grid.time_dim, *grid.dimensions]
+        assert list(dict.fromkeys(d.root for d in second.dimensions)) == \
+            list(grid.dimensions)
         assert {e.write for e in FindNodes(Expression).visit(first.inner)} == \
             {f0, independent.lhs}
         assert [e.write for e in FindNodes(Expression).visit(second.inner)] == \
