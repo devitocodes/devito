@@ -2,7 +2,9 @@ from itertools import groupby
 
 from sympy import sympify
 
-from devito.finite_differences.differentiable import IndexSum
+from devito.finite_differences.differentiable import (
+    EvalDerivative, IndexDerivative, IndexSum
+)
 from devito.ir.clusters import Queue
 from devito.ir.support import (
     AFFINE, PARALLEL, PARALLEL_IF_ATOMIC, PARALLEL_IF_PVT, SKEWABLE, TILABLE, Interval,
@@ -241,16 +243,33 @@ class AnalyzeHeuristicBlocking(AnayzeBlockingBase):
     def process(self, clusters):
         clusters = super().process(clusters)
 
-        # Heuristic: if there aren't at least two TILABLE Dimensions, drop it
+        # Heuristic: if there aren't at least two TILABLE Dimensions, drop it, unless
+        # there is a single one to block outside the innermost, e.g. along `x` of a
+        # 2D Grid
         processed = []
         for c in clusters:
-            if c.properties.nblockable > 1:
+            if c.properties.nblockable > 1 or self._single_blockable(c):
                 processed.append(c)
             else:
                 properties = c.properties.drop(properties=TILABLE)
                 processed.append(c.rebuild(properties=properties))
 
         return processed
+
+    def _single_blockable(self, cluster):
+        """
+        True if `cluster` has a single TILABLE Dimension, the only one outside the
+        innermost that could be blocked.
+        """
+        return (cluster.properties.nblockable == 1 and not self.inner and
+                self._ncandidates(cluster) == 1)
+
+    def _ncandidates(self, cluster):
+        """The number of Dimensions of `cluster`, but its innermost, that could be
+        blocked."""
+        return len([i.dim for i in cluster.ispace[:-1]
+                    if AFFINE in cluster.properties[i.dim] and
+                    {PARALLEL, PARALLEL_IF_PVT} & cluster.properties[i.dim]])
 
     def callback(self, clusters, prefix):
         if not prefix:
@@ -264,9 +283,16 @@ class AnalyzeHeuristicBlocking(AnayzeBlockingBase):
         if all(not self._has_data_reuse(c) for c in clusters):
             return clusters
 
-        # Heuristic: if all Clusters operate on local SubDimensions, then it means
-        # that all IterationSpaces are tiny, hence we can skip
-        if all(any(i.dim.is_Sub and i.dim.local for i in c.ispace) for c in clusters):
+        # A single Dimension to block, e.g. along `x` of a 2D Grid, is worth it only
+        # for the temporaries of a block, e.g. of the inner derivative of a derivative
+        # of a derivative, not for a plain stencil, which streams along it as well
+        if not self.inner and all(self._ncandidates(c) == 1 for c in clusters) and \
+           not any(_has_nested_derivative(c) for c in clusters):
+            return clusters
+
+        # Heuristic: if all Clusters operate on a local SubDimension along `d`, then
+        # it means that all IterationSpaces are tiny along it, hence we can skip
+        if d.is_Sub and d.local:
             return clusters
 
         processed = []
@@ -356,17 +382,27 @@ class SynthesizeBlocking(Queue):
 
         base = self.sregistry.make_name(prefix=d.root.name)
 
+        # A single blocked Dimension spans the others whole, so wider blocks still
+        # fit the caches and recompute less of their halo, e.g. a quarter of the
+        # block for the temporaries of a derivative of a derivative of order 8
+        single = all(c.properties.nblockable == 1 and
+                     not any(i.dim.is_Block for i in c.ispace) for c in clusters)
+        default_step = 32 if single else 16
+
         name = self.sregistry.make_name(prefix=f"{base}_blk")
-        bd = BlockDimension(name, d, d.symbolic_min, d.symbolic_max)
+        bd = BlockDimension(name, d, d.symbolic_min, d.symbolic_max,
+                            default_step=default_step)
         step = bd.step
         block_dims = [bd]
 
         for _ in range(1, self.levels):
             name = self.sregistry.make_name(prefix=f"{base}_blk")
-            bd = BlockDimension(name, bd, bd, bd + bd.step - 1, size=step)
+            bd = BlockDimension(name, bd, bd, bd + bd.step - 1, size=step,
+                                default_step=default_step)
             block_dims.append(bd)
 
-        bd = BlockDimension(d.name, bd, bd, bd + bd.step - 1, 1, size=step)
+        bd = BlockDimension(d.name, bd, bd, bd + bd.step - 1, 1, size=step,
+                            default_step=default_step)
         block_dims.append(bd)
 
         retval = self.mapper[k] = tuple(block_dims), bd
@@ -668,3 +704,13 @@ def apply_par_tiles(clusters, options, **kwargs):
         processed.extend(c.subs(subs, compact) for c in g)
 
     return processed
+
+
+def _is_derivative(expr):
+    return isinstance(expr, (EvalDerivative, IndexDerivative))
+
+
+def _has_nested_derivative(cluster):
+    """True if `cluster` computes a derivative of a derivative."""
+    return any(search(list(i.args), _is_derivative)
+               for i in search(cluster.exprs, _is_derivative))

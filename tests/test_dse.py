@@ -2326,12 +2326,14 @@ class TestAliases:
         op = Operator(eq, opt=('advanced', {'cire-maxpar': 'basic'}))
 
         # Check code generation
-        xs, ys = get_params(op, 'x_size', 'y_size')
+        xs, ys = get_params(op, 'x0_blk0_size', 'y_size')
         arrays = [i for i in FindSymbols().visit(op) if i.is_Array]
         assert len(arrays) == 2
         check_array(arrays[0], ((2, 2), (2, 2)), (xs+4, ys+4))
         check_array(arrays[1], ((2, 2), (2, 2)), (xs+4, ys+4))
-        assert_structure(op, ['t,x,y', 't,x,y'], 't,x,y,x,y')
+        prefix = ['t'] if 'openmp' in configuration['language'] else []
+        assert_structure(op, prefix + ['t,x0_blk0,x,y', 't,x0_blk0,x,y'],
+                         't,x0_blk0,x,y,x,y')
 
     @pytest.mark.parametrize('rotate', [False, True])
     def test_blocking_options(self, rotate):
@@ -2704,7 +2706,7 @@ class TestAliases:
         u = TimeFunction(name="u", grid=grid)
         op = Operator(Eq(u.forward, u.dy.dy.subs(mapper),
                          subdomain=grid.interior))
-        assert_structure(op, ['t,x,y'], 'txy')
+        assert_structure(op, ['t,x0_blk0,x,y'], 't,x0_blk0,x,y')
 
     def test_dtype_aliases(self):
         a = np.arange(64).reshape((8, 8))

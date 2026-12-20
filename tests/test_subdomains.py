@@ -453,9 +453,12 @@ class TestSubDomainScheduling:
         op = Operator(eqs, name='defer_slab_producer',
                       opt=('advanced', {'openmp': False}))
 
+        # The core and the slab nests are independent, in either order
         trees = retrieve_iteration_tree(op, mode='superset')
-        assert [{e.write for e in FindNodes(Expression).visit(t.inner)}
-                for t in trees] == [{v}, {w, phi}, {p}]
+        writes = [frozenset(e.write for e in FindNodes(Expression).visit(t.inner))
+                  for t in trees]
+        assert len(writes) == 3
+        assert set(writes) == {frozenset({v}), frozenset({w, phi}), frozenset({p})}
 
         # Away from the y boundaries, w = 2*y and phi = 1, so p.forward = 3
         y = grid.distributor.glb_numb[1]
@@ -484,9 +487,10 @@ class TestSubDomainScheduling:
 
         trees = [t for t in retrieve_iteration_tree(op) if t[0].dim.is_Time]
         writes = [set(FindSymbols('writes').visit(t.inner)) for t in trees]
+        # The core and the slab nests are independent, in either order
         assert len(writes) == nloops
-        assert writes[0] == {v}
-        assert writes[-1] == {w, phi, p}
+        assert {v} in writes
+        assert {w, phi, p} in writes
 
         a.data[:] = 2
         v.data[:] = np.arange(grid.shape[1])
@@ -1016,8 +1020,8 @@ class TestMultiSubDomain:
         # Make sure it jit-compiles
         _ = op.cfunction
 
-        assert_structure(op, ['t,n0', 't,n0,x,y', 't,n0,x,y'],
-                         't,n0,x,y,x,y')
+        assert_structure(op, ['t,n0', 't,n0,x0_blk0,x,y', 't,n0,x0_blk0,x,y'],
+                         't,n0,x0_blk0,x,y,x,y')
 
     def test_guarding(self):
 
