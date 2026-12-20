@@ -3000,6 +3000,38 @@ class TestAliases:
             # 3 casts in memalign, 3 in memset
             assert str(op).count(cast) == 6
 
+    def test_nested_alias_over_extended_region(self):
+        """
+        An alias nested in one hoisted over a larger region is computed over it.
+        """
+        grid = Grid(shape=(21, 21))
+        x, y = grid.dimensions
+
+        lam = Function(name='lam', grid=grid, space_order=4)
+        mu = Function(name='mu', grid=grid, space_order=4, avg_mode='safe_harmonic')
+        n = Function(name='n', grid=grid, space_order=4)
+        e = Function(name='e', grid=grid, space_order=4, staggered=(x, y))
+        f = TimeFunction(name='f', grid=grid, space_order=4, staggered=(x, y))
+        for i, func in enumerate((lam, mu, n, e)):
+            func.data[:] = np.random.default_rng(i).uniform(1, 2, grid.shape)
+
+        # The same invariant at the points of `f`, where `mu` is averaged by
+        # nested aliases, and at the nodes over the reach of the interpolation
+        coeff = sqrt(lam + mu)
+        nodal = (coeff*n).diff((x, 0), x0={x: x + x.spacing/2}, fd_order=4).diff(
+            (y, 0), x0={y: y + y.spacing/2}, fd_order=4)
+        eq = Eq(f.forward, coeff*e + nodal)
+
+        op0 = Operator(eq, opt='noop')
+        op1 = Operator(eq)
+        assert not any(any(op1._dspace[d].offsets) for d in grid.dimensions)
+
+        op0.apply(time_M=0)
+        f0 = np.array(f.data)
+        f.data[:] = 0
+        op1.apply(time_M=0)
+        assert np.allclose(f.data, f0, rtol=1e-5)
+
 
 class TestIsoAcoustic:
 
