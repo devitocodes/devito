@@ -1360,13 +1360,13 @@ class TestStreaming:
         op1 = Operator(eqns, opt=('cire-sops', 'tasking', 'orchestrate'))
         op2 = Operator(eqns, opt=('tasking', 'cire-sops', 'orchestrate'))
 
-        # Check generated code
-        for op in [op1, op2]:
+        # Check generated code; with tasking first, the temporary waits for the lock
+        for op, nsections in [(op1, 4), (op2, 2)]:
             assert len(retrieve_iteration_tree(op)) == 3
             assert len([i for i in FindSymbols().visit(op) if isinstance(i, Lock)]) == 1
             sections = FindNodes(Section).visit(op)
-            assert len(sections) == 4
-            wait = str(sections[2].body[0].body[0].body[0])
+            assert len(sections) == nsections
+            wait = str(sections[-2].body[0].body[0].body[0])
             if configuration['language'] == 'openacc':
                 assert wait == 'wait_lock0(t1,lock0);'
             else:
