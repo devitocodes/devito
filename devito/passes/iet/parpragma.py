@@ -6,6 +6,7 @@ import cgen as c
 import numpy as np
 from sympy import And, Max, true
 
+from devito.arch.compiler import ClangCompiler
 from devito.data import FULL
 from devito.ir import (
     VECTORIZED, Conditional, Dereference, DummyEq, Expression, ExpressionBundle,
@@ -70,6 +71,12 @@ class PragmaSimdTransformer(PragmaTransformer):
             simd = as_tuple(simd(self.simd_reg_nbytes, *aligned))
         else:
             simd = as_tuple(self.langbb['simd-for'])
+
+        # The interleaving that suits the platform, which clang reads right before
+        # the loop
+        interleave = self.platform.simd_interleave
+        if interleave and isinstance(self.compiler, ClangCompiler):
+            simd += (Pragma(f'clang loop interleave_count({interleave})'),)
 
         return simd
 

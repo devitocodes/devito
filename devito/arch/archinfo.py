@@ -895,6 +895,14 @@ class Platform:
         return 1
 
     @property
+    def simd_interleave(self):
+        """
+        The number of SIMD iterations a vectorized loop interleaves, or None to leave
+        it to the backend compiler.
+        """
+        return None
+
+    @property
     def threads_per_core(self):
         return self.cores_logical // self.cores_physical
 
@@ -1028,6 +1036,12 @@ class Arm(Cpu64):
 
 
 class AppleArm(Arm):
+
+    @property
+    def simd_interleave(self):
+        # Their 128-bit vectors leave the vector units idle on one iteration of a
+        # stencil loop at a time, which clang picks for an `omp simd` loop
+        return 4
 
     @cached_property
     def march(self):
