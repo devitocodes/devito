@@ -10,8 +10,8 @@ from devito.finite_differences import EvalDerivative, IndexDerivative, Weights
 from devito.ir import (
     PARALLEL_IF_PVT, SEPARABLE, SEQUENTIAL, Cluster, ClusterGroup, ExprGeometry, Forward,
     Interval, IntervalGroup, IterationSpace, LabeledVector, Properties, Queue, Vector,
-    extrema, maximum, minimum, normalize_properties, relax_properties, unbounded, vmax,
-    vmin
+    WaitLock, extrema, maximum, minimum, normalize_properties, normalize_syncs,
+    relax_properties, unbounded, vmax, vmin
 )
 from devito.passes.clusters.cse import _cse
 from devito.passes.clusters.utils import expose_tuning_knobs
@@ -158,6 +158,10 @@ class CireTransformer:
         processed, subs = lower_schedule(schedule, meta, self.sregistry,
                                          self.opt_ftemps, self.opt_min_dtype,
                                          self.opt_minmem)
+
+        # The temporaries are computed before the Clusters reading them, so they
+        # wait for the same locks, e.g. on data streamed in asynchronously
+        processed = [i.rebuild(syncs=_waits(i, cgroup)) for i in processed]
 
         # [Clusters]_k -> [Clusters]_k (optimization)
         if self.opt_multisubdomain:
@@ -1742,3 +1746,14 @@ class SubIterMapper(dict):
         di = self[d] = IncrDimension(name, d, m, pd.symbolic_size, 1, pd.step)
 
         return di
+
+
+def _waits(cluster, readers):
+    """
+    The syncs of `cluster`, a temporary of `readers`, with the WaitLocks of `readers`
+    along its Dimensions.
+    """
+    dimensions = set(cluster.ispace.dimensions)
+    waits = [{d: [s for s in v if isinstance(s, WaitLock)]}
+             for c in readers for d, v in c.syncs.items() if d in dimensions]
+    return normalize_syncs(cluster.syncs, *waits)
