@@ -15,6 +15,7 @@ from devito import (  # noqa
     norm, sin, solve, sqrt, switchconfig, transpose
 )
 from devito.exceptions import InvalidArgument, InvalidOperator
+from devito.finite_differences.differentiable import IndexDerivative
 from devito.ir import (
     Conditional, DummyEq, Expression, FindNodes, FindSymbols, Iteration,
     ParallelIteration, retrieve_iteration_tree
@@ -98,6 +99,10 @@ def test_pow_to_mul(expr, expected):
     ('foo(4*fa[x] + 4*fb[x])', 'foo(4*(fa[x] + fb[x]))'),
     ('floor(0.1*a + 0.1*fa[x])', 'floor(0.1*(a + fa[x]))'),
     ('floor(0.1*(a + fa[x]))', 'floor(0.1*(a + fa[x]))'),
+    ('a*fa[x] - a*fb[x]', 'a*(fa[x] - fb[x])'),
+    ('0.1*a*fa[x] - 0.1*a*fb[x] + 0.2*a*fa[x + 1]',
+     'a*(0.1*(fa[x] - fb[x]) + 0.2*fa[x + 1])'),
+    ('a*fa[x] + fb[x]', 'a*fa[x] + fb[x]'),
 ])
 def test_factorize(expr, expected):
     grid = Grid((4, 5))
@@ -110,6 +115,35 @@ def test_factorize(expr, expected):
     foo = lambda *args: DefFunction('foo', tuple(args))  # noqa
 
     assert str(collect_nested(eval(expr))) == expected
+
+
+def test_factorize_constant_out_of_index_derivative():
+    """A Constant in the summand of an unexpanded derivative is pulled out of it."""
+    grid = Grid((21, 21))
+    u = TimeFunction(name='u', grid=grid, space_order=8)
+    b = Constant(name='b')
+
+    outer = max((b*u.dx).dx._evaluate(expand=False).find(IndexDerivative),
+                key=lambda i: i.depth)
+    assert b in outer.expr.args
+
+    factorized = collect_nested(outer)
+    assert factorized.is_Mul and b in factorized.args
+    assert not any(b in i.expr.free_symbols for i in factorized.find(IndexDerivative))
+
+
+@pytest.mark.parametrize('expand', [True, False])
+def test_factorize_constant_out_of_derivative(expand):
+    """A Constant inside a derivative of a temporary is multiplied once a point."""
+    grid = Grid((21, 21))
+    u = TimeFunction(name='u', grid=grid, space_order=8)
+    b = Constant(name='b')
+
+    op = Operator(Eq(u.forward, (b*u.dx).dx), opt=('advanced', {'expand': expand}))
+
+    exprs = [i.expr for i in FindNodes(Expression).visit(op)]
+    assert sum(str(e.rhs).count('b') for e in exprs) == 1
+    assert not any(e.is_Increment and 'b' in str(e.rhs) for e in exprs)
 
 
 @pytest.mark.parametrize('expr,expected,estimate', [
@@ -1118,7 +1152,7 @@ class TestAliases:
 
         # Also check against expected operation count to make sure
         # all redundancies have been detected correctly
-        assert sum(i.ops for i in summary1.values()) == 74
+        assert sum(i.ops for i in summary1.values()) == 65
 
     @pytest.mark.parametrize('rotate', [False, True])
     def test_from_different_nests(self, rotate):
@@ -1371,7 +1405,7 @@ class TestAliases:
         arrays = get_arrays(op)
         assert len(arrays) == 1
         check_array(arrays[0], ((1, 0), (1, 0), (0, 0)), (xs+1, ys+1, zs))
-        assert op._profiler._sections['section1'].sops == 15
+        assert op._profiler._sections['section1'].sops == 12
 
     def test_catch_duplicate_from_different_clusters(self):
         """
@@ -1435,7 +1469,7 @@ class TestAliases:
 
         op = Operator(eq)
         assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 2
-        assert op._profiler._sections['section0'].sops == 67
+        assert op._profiler._sections['section0'].sops == 59
 
     def test_hoisting_iso_ot4_akin(self):
         """
@@ -1453,7 +1487,7 @@ class TestAliases:
 
         op = Operator(eq, opt=('advanced', {'openmp': False}))
         assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 0
-        assert op._profiler._sections['section0'].sops == 34
+        assert op._profiler._sections['section0'].sops == 33
 
         # The Eq implements an OT4 iso-acoustic stencil
         pde = m * u.dt2 - u.laplace - s**2/12 * u.biharmonic(1/m)
@@ -1461,12 +1495,12 @@ class TestAliases:
 
         op0 = Operator(eq, opt=('advanced', {'openmp': False}))
         assert len([i for i in FindSymbols().visit(op0) if i.is_Array]) == 2
-        assert op0._profiler._sections['section1'].sops == 62
+        assert op0._profiler._sections['section1'].sops == 61
 
         op1 = Operator(eq, opt=('advanced', {'openmp': False}),
                        subs={i: 0.5 for i in grid.spacing_symbols})
         assert len([i for i in FindSymbols().visit(op1) if i.is_Array]) == 2
-        assert op1._profiler._sections['section1'].sops == 44
+        assert op1._profiler._sections['section1'].sops == 43
 
     def test_hoisting_scalar_divs(self):
         """
@@ -1486,7 +1520,7 @@ class TestAliases:
 
         for op in [op0, op1]:
             assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 0
-            assert op._profiler._sections['section0'].sops == 26
+            assert op._profiler._sections['section0'].sops == 25
             exprs = FindNodes(Expression).visit(op)
             assert len(exprs) == 5
             assert all(e.is_scalar for e in exprs[:-1])
@@ -2074,11 +2108,11 @@ class TestAliases:
         ('f.dx.dx + g.dx.dx',
          (1, 2, (0, 1)), (46, 61, 16)),
         ('v.dx.dx + p.dx.dx',
-         (2, 2, (0, 2)), (61, 61, 25)),
+         (2, 2, (0, 2)), (61, 61, 24)),
         ('(v.dx + v.dy).dx - (v.dx + v.dy).dy + 2*f.dx.dx + f*f.dy.dy + f.dx.dx(x0=1)',
          (3, 3, (0, 3)), (218, 202, 66)),
         ('(g*(1 + f)*v.dx).dx + (2*g*f*v.dx).dx',
-         (1, 1, (0, 1)), (52, 66, 20)),
+         (1, 1, (0, 1)), (52, 66, 19)),
         ('g*(f.dx.dx + g.dx.dx)',
          (1, 2, (0, 1)), (47, 62, 17)),
     ])
@@ -2660,7 +2694,7 @@ class TestAliases:
         op = Operator(eq)
 
         assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 1
-        assert op._profiler._sections['section0'].sops == 16
+        assert op._profiler._sections['section0'].sops == 15
 
     def test_issue_2163(self):
         grid = Grid((3, 3))
@@ -3078,10 +3112,10 @@ class TestIsoAcoustic:
         assert summary0[('section1', None)].ops == 8
         assert np.isclose(summary0[('section0', None)].oi, 3.136, atol=0.001)
 
-        assert summary1[('section0', None)].ops == 31
+        assert summary1[('section0', None)].ops == 30
         assert summary1[('section1', None)].ops == 8
         assert summary1[('section2', None)].ops == 4
-        assert np.isclose(summary1[('section0', None)].oi, 1.767, atol=0.001)
+        assert np.isclose(summary1[('section0', None)].oi, 1.711, atol=0.001)
 
         assert np.allclose(u0.data, u1.data, atol=10e-5)
         assert np.allclose(rec0.data, rec1.data, atol=10e-5)
@@ -3141,8 +3175,8 @@ class TestTTI:
         assert np.allclose(self.tti_noopt[1].data, rec.data, atol=10e-1)
 
         # Check expected opcount/oi
-        assert summary[('section1', None)].ops == 92
-        assert np.isclose(summary[('section1', None)].oi, 1.99, atol=0.001)
+        assert summary[('section1', None)].ops == 90
+        assert np.isclose(summary[('section1', None)].oi, 1.949, atol=0.001)
 
         # With optimizations enabled, there should be exactly four BlockDimensions
         op = wavesolver.op_fwd()
@@ -3190,7 +3224,7 @@ class TestTTI:
 
     @switchconfig(profiling='advanced')
     @pytest.mark.parametrize('space_order,expected', [
-        (8, 154), (16, 272)
+        (8, 152), (16, 270)
     ])
     def test_opcounts(self, space_order, expected):
         op = self.tti_operator(opt='advanced', space_order=space_order)
@@ -3199,7 +3233,7 @@ class TestTTI:
 
     @switchconfig(profiling='advanced')
     @pytest.mark.parametrize('space_order,exp_ops,exp_arrays', [
-        (4, 122, 6), (8, 225, 7)
+        (4, 120, 6), (8, 223, 7)
     ])
     def test_opcounts_adjoint(self, space_order, exp_ops, exp_arrays):
         wavesolver = self.tti_operator(space_order=space_order,
