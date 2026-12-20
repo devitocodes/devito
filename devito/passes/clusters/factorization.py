@@ -2,6 +2,7 @@ from collections import defaultdict
 
 from sympy import Add, Mul, S, collect
 
+from devito.finite_differences.differentiable import IndexDerivative, IndexSum
 from devito.ir import cluster_pass
 from devito.symbolics import (
     BasicWrapperMixin, estimate_cost, q_routine, retrieve_symbols, reuse_if_untouched
@@ -99,7 +100,7 @@ def collect_special(expr, strategy):
         w_funcs = Add(*w_funcs, evaluate=False)
         w_funcs = collect(w_funcs, funcs, evaluate=False)
         try:
-            terms.extend([Mul(k, collect_const(v), evaluate=False)
+            terms.extend([Mul(k, collect_symbols(v), evaluate=False)
                           for k, v in w_funcs.items()])
         except AttributeError:
             assert w_funcs == 0
@@ -110,7 +111,7 @@ def collect_special(expr, strategy):
     w_pows = Add(*w_pows, evaluate=False)
     w_pows = collect(w_pows, pows, evaluate=False)
     try:
-        terms.extend([Mul(k, collect_const(v), evaluate=False)
+        terms.extend([Mul(k, collect_symbols(v), evaluate=False)
                       for k, v in w_pows.items()])
     except AttributeError:
         assert w_pows == 0
@@ -121,7 +122,7 @@ def collect_special(expr, strategy):
     if len(set(symbols)) != len(symbols):
         w_coeffs = collect(w_coeffs, symbols, evaluate=False)
         try:
-            terms.extend([Mul(k, collect_const(v), evaluate=False)
+            terms.extend([Mul(k, collect_symbols(v), evaluate=False)
                           for k, v in w_coeffs.items()])
         except AttributeError:
             assert w_coeffs == 0
@@ -181,9 +182,55 @@ def collect_const(expr):
     return Add(*terms)
 
 
+def collect_symbols(expr):
+    """
+    Pull the symbols common to all terms of a sum out of it, then collect the
+    numeric coefficients of what remains (see `collect_const`), e.g. a Constant `b`
+    in `0.1*b*fa[x] - 0.1*b*fb[x]`, which becomes `b*(0.1*(fa[x] - fb[x]))`.
+    """
+    if not expr.is_Add:
+        return collect_const(expr)
+
+    factors = [_factors(i) for i in expr.args]
+    common = set.intersection(*[{f for f in i if f.is_Symbol} for i in factors])
+    if not common:
+        return collect_const(expr)
+
+    # In the order of the first term, for a deterministic output
+    common = [f for f in factors[0] if f in common]
+    terms = Add(*[Mul(*[f for f in i if f not in common]) for i in factors])
+    return Mul(*common, collect_const(terms), evaluate=False)
+
+
+def _factors(expr):
+    """The factors of a product, through the nested products it is made of."""
+    if not expr.is_Mul:
+        return [expr]
+    return [f for i in expr.args for f in _factors(i)]
+
+
+def pull_invariants(expr):
+    """
+    Pull the factors of the summand of an IndexSum that do not depend on its
+    Dimensions out of it, e.g. a Constant `b` in `IndexSum(b*f[x + i]*w[i], i)`,
+    which becomes `b*IndexSum(f[x + i]*w[i], i)`.
+    """
+    dimensions = set(expr.dimensions)
+    factors = Mul.make_args(expr.expr)
+    invariant = [f for f in factors if not f.free_symbols & dimensions]
+    if not invariant:
+        return expr
+
+    # An IndexDerivative keeps its weights and at least one varying factor
+    varying = [f for f in factors if f not in invariant]
+    if isinstance(expr, IndexDerivative) and len(varying) < 2:
+        return expr
+    return Mul(*invariant, expr._rebuild(Mul(*varying)), evaluate=False)
+
+
 def strategy0(expr, strategy):
     rebuilt = collect_special(expr, strategy)
-    rebuilt = collect_const(rebuilt)
+    rebuilt = collect_symbols(rebuilt)
 
     return rebuilt
 
@@ -225,6 +272,9 @@ def _collect_nested(expr, strategy):
         rhs, _ = _collect_nested(expr.rhs, strategy)
         expr = reuse_if_untouched(expr, (expr.lhs, rhs))
         return expr, {}
+    elif isinstance(expr, IndexSum):
+        summand, _ = _collect_nested(expr.expr, strategy)
+        return pull_invariants(expr._rebuild(summand)), {}
     else:
         args, candidates = zip(
             *[_collect_nested(a, strategy) for a in expr.args], strict=True
