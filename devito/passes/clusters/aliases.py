@@ -759,8 +759,11 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps):
             # `d` is necessarily part of the write-to region, so we have to
             # adjust the Interval's stamp. For example, consider `i=x[0,0]<1>`
             # and `interval=x[-4,4]<0>`; here we need to use `<1>` as stamp,
-            # which is what appears in `ispace`
-            interval = interval.lift(i.stamp)
+            # which is what appears in `ispace`. The alias is needed wherever
+            # the Cluster iterates, which may extend past its own points, e.g.
+            # the Cluster of an alias computed over the region of a larger one:
+            # the write-to region is the sum of the two
+            interval = interval.translate(i.lower, i.upper).lift(i.stamp)
 
             # Construct the write-to space, which will define the shape of the
             # temporary, and the iteration intervals in which it will be
