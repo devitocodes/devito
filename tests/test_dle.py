@@ -1,3 +1,4 @@
+import sys
 from functools import reduce
 from operator import mul
 
@@ -401,6 +402,25 @@ def test_cache_blocking_2d_stencil():
     assert op.arguments(time_M=1)['x0_blk0_size'] == 32
 
     assert_blocking(Operator(Eq(u.forward, u + 1)), {})
+
+
+@pytest.mark.parametrize('platform,compiler,interleaved', [
+    pytest.param('m1', 'clang', True,
+                 marks=pytest.mark.skipif(sys.platform != 'darwin',
+                                          reason="Apple's clang is only on macOS")),
+    ('cpu64', 'gcc', False)
+])
+def test_simd_interleave(platform, compiler, interleaved):
+    """On Apple silicon, clang interleaves the vectorized loops."""
+    with switchconfig(platform=platform, compiler=compiler, language='openmp'):
+        grid = Grid(shape=(20, 20, 20))
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        op = Operator(Eq(u.forward, u.laplace))
+
+        innermost = retrieve_iteration_tree(op)[-1][-1]
+        pragmas = [str(i.ccode.value) for i in innermost.pragmas]
+        assert pragmas[0].startswith('omp simd')
+        assert ('clang loop interleave_count(4)' in pragmas) == interleaved
 
 
 @pytest.mark.parametrize("shape", [(10,), (10, 45), (20, 33), (10, 31, 45), (45, 31, 45)])
