@@ -614,7 +614,8 @@ class TestSubDimension:
         if flag:
             assert_structure(op, ['t,x,y,z'], 't,x,y,z')
         else:
-            assert_structure(op, ['t,x,y,z', 't,x,y,z'], 't,x,y,z,z')
+            assert_structure(op, ['t,x0_blk0,y0_blk0,x,y,z', 't,x0_blk0,y0_blk0,x,y,z'],
+                             't,x0_blk0,y0_blk0,x,y,z,z')
 
     def test_subdimmiddle_notparallel(self):
         """

@@ -479,12 +479,15 @@ class Stepper(Queue):
 
 
 @timed_pass(name='communications')
-def communications(clusters, **kwargs):
+def communications(clusters, options=None, **kwargs):
     """
     Enrich a sequence of Clusters by adding special Clusters representing data
     communications for distributed parallelism.
     """
-    clusters = HaloComms(**kwargs).process(clusters)
+    # Without MPI there is no halo to exchange, and a HaloTouch would only keep the
+    # Clusters around it from being fused
+    if options is None or options['mpi']:
+        clusters = HaloComms(**kwargs).process(clusters)
     clusters = reduction_comms(clusters)
 
     check_halo_writes(clusters)
