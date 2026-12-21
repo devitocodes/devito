@@ -9,7 +9,8 @@ from devito import (
 from devito.data import LEFT
 from devito.exceptions import InvalidOperator
 from devito.ir.iet import (
-    BusyWaitCall, FindNodes, Iteration, MapNodes, TimedList, retrieve_iteration_tree
+    BusyWaitCall, Conditional, FindNodes, FindSymbols, Iteration, MapNodes, TimedList,
+    retrieve_iteration_tree
 )
 from devito.operator.profiling import TimeLoopTimer
 from devito.types import ArrayMapped
@@ -260,6 +261,44 @@ class TestCodeGeneration:
                       platform='nvidiaX', language='openacc')
 
         assert '<algorithm>' in str(op)
+
+    def test_guard_subdomain_bounds(self):
+        """
+        A tiled nest with bounds offset by SubDomain thicknesses is skipped when
+        a trip count isn't positive, such as in an empty MPI overlap region.
+        A plain domain nest needs no such guard.
+        """
+        class Middle(SubDomain):
+            name = 'middle'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: ('middle', 2, 2), y: y}
+
+        grid = Grid(shape=(11, 11))
+        middle = Middle(grid=grid)
+
+        f = Function(name='f', grid=grid)
+        g = Function(name='g', grid=grid)
+
+        op = Operator([Eq(f, 1), Eq(g, 1, subdomain=middle)],
+                      platform='nvidiaX', language='openacc',
+                      opt=('advanced', {'par-tile': (32, 4)}))
+
+        conds = [i for i in FindNodes(Conditional).visit(op)
+                 if FindNodes(Iteration).visit(i)]
+        assert len(conds) == 1
+        guarded = FindNodes(Iteration).visit(conds[0].then_body)
+        assert guarded[0].pragmas[0].ccode.value.startswith('acc parallel loop tile')
+        assert {i.function for i in FindSymbols('indexeds').visit(conds[0])} == {g}
+        assert {i.name for i in conds[0].condition.free_symbols} & \
+            {'x_ltkn0', 'x_rtkn0'}
+
+        op.apply()
+
+        assert np.all(f.data == 1)
+        assert np.all(g.data[2:-2] == 1)
+        assert np.all(g.data[:2] == 0) and np.all(g.data[-2:] == 0)
 
     @pytest.mark.parametrize('profiling', ['advanced1', 'advanced2'])
     @pytest.mark.parametrize('npthreads', [None, 1])
