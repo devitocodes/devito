@@ -12,7 +12,9 @@ from devito import (
     switchconfig
 )
 from devito.finite_differences import LocalScatter, LocalSum
-from devito.ir import FindSymbols, LoweredEq
+from devito.ir import (
+    Conditional, FindNodes, FindSymbols, LoweredEq, retrieve_iteration_tree
+)
 from devito.operations.interpolators import (
     LinearInterpolator, SincInterpolator, _cell_indices
 )
@@ -96,6 +98,32 @@ class TestLocalSum:
 
         expected = np.array([0., 2.5, 0.]) + (7. if increment else 0.)
         np.testing.assert_allclose(rcv.data, expected)
+
+    @pytest.mark.parametrize('opt', ['noop', 'advanced'])
+    def test_partial_support(self, opt):
+        """Each valid tap contributes one, including those in the halo."""
+        grid = Grid(shape=(21, 21))
+        f = Function(name='f', grid=grid, space_order=2)
+        f.data_with_halo[:] = 1
+        points = np.array([(0, 8), (4, 8), (5, 8), (14, 8), (15, 8), (15, 4)])
+        weights = np.ones((len(points), 2, 4), dtype=np.float32)
+        rcv = PrecomputedSparseFunction(name='rcv', grid=grid, npoint=len(points),
+                                        r=2, gridpoints=points,
+                                        interpolation_coeffs=weights)
+        op = Operator(rcv.interpolate(f), opt=opt)
+
+        # Only the fallback should check individual taps
+        trees = retrieve_iteration_tree(op, mode='superset')
+        if opt == 'noop':
+            slow, = trees
+        else:
+            fast, slow = trees
+            assert not FindNodes(Conditional).visit(fast.inner)
+        assert len(FindNodes(Conditional).visit(slow.inner)) == 1
+
+        # Along either axis the support is [pos - 1, pos + 2] clipped to [4, 16]
+        op.apply(x_m=6, x_M=14, y_m=6, y_M=14)
+        np.testing.assert_array_equal(rcv.data, [0, 12, 16, 16, 12, 9])
 
     def test_zero(self):
         grid = Grid(shape=(17,))
@@ -1506,10 +1534,15 @@ class TestSubDomainInterpolation:
 
         assert np.all(np.isclose(sr0.data, sr2.data))
         assert np.all(np.isclose(sr1.data, sr2.data))
-        assert_structure(op,
-                         ['p_sr0', 'p_sr0rp_sr0xrp_sr0y', 'p_sr1',
-                          'p_sr1rp_sr1xrp_sr1y', 'p_sr2', 'p_sr2rp_sr2xrp_sr2y'],
-                         'p_sr0rp_sr0xrp_sr0yp_sr1rp_sr1xrp_sr1yp_sr2rp_sr2xrp_sr2y')
+
+        # Each point loop contains a full and a partial support nest
+        trees = []
+        iters = []
+        for p in ('p_sr0', 'p_sr1', 'p_sr2'):
+            support = f'r{p}x,r{p}y'
+            trees.extend([p, f'{p},{support}', f'{p},{support}'])
+            iters.extend([p, support, support])
+        assert_structure(op, trees, ','.join(iters))
 
     def test_inject_subdomain(self, grid, coords):
         """
