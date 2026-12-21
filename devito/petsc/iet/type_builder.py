@@ -1,3 +1,5 @@
+from ctypes import POINTER, c_int
+
 import numpy as np
 
 from devito.petsc.types import (
@@ -9,8 +11,7 @@ from devito.petsc.types import (
 )
 from devito.symbolics import String
 from devito.tools import frozendict
-from devito.types import Array, Symbol
-from devito.types.dimension import CustomDimension
+from devito.types import Object, Symbol
 from devito.types.misc import PostIncrementIndex
 
 
@@ -94,7 +95,7 @@ class BaseTypeBuilder:
 
     def _make_lc_arrays(self, distributor):
         """
-        One stack Array per spatial dim with per-rank node counts.
+        One runtime array per spatial dim with per-rank node counts.
         """
         sreg = self.sregistry
         # Each level's distributor is keyed by its own Dimensions (the fine
@@ -103,12 +104,10 @@ class BaseTypeBuilder:
         dims = distributor.dimensions
         arrays = []
         for dim in reversed(dims):
-            sizes = tuple(len(sub) for sub in distributor.decomposition[dim])
-            d = CustomDimension(name=sreg.make_name(prefix='i'), symbolic_size=len(sizes))
-            arrays.append(Array(
-                name=sreg.make_name(prefix=f'l{dim.name}'),
-                dimensions=(d,), dtype=np.int32,
-                scope='stack', initvalue=sizes
+            sizes = [len(sub) for sub in distributor.decomposition[dim]]
+            arrays.append(Object(
+                sreg.make_name(prefix=f'l{dim.name}'), POINTER(c_int),
+                value=(c_int*len(sizes))(*sizes)
             ))
         return arrays
 

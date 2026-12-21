@@ -1,6 +1,8 @@
 import math
 from functools import cached_property
 
+import numpy as np
+
 from devito.data import FULL
 from devito.ir.iet import BlankLine, DummyExpr
 from devito.petsc.iet.nodes import (
@@ -10,6 +12,7 @@ from devito.symbolics import (
     VOID, Byref, Cast, FieldFromComposite, FieldFromPointer, IndexedPointer, Null,
     String
 )
+from devito.types import Constant
 
 
 def local_array_size(target):
@@ -264,13 +267,10 @@ class BuilderBase:
             petsc_call('DMSetApplicationContext', [dmda, Byref(mainctx)])
         )
 
-    # TODO: Use symbols for DMDA create inputs so code doesn't change when
-    # topology changes etc..
-    def _create_dmda(self, dmda, shape=None, lc_arrays=None):
+    def _create_dmda(self, dmda, grid=None, lc_arrays=None):
         sobjs = self.solver_objs
-        grid = self.field_data.grid
+        grid = grid or self.field_data.grid
         nspace_dims = len(grid.dimensions)
-        shape = shape or grid.shape
 
         # MPI communicator
         args = [sobjs['comm']]
@@ -283,10 +283,16 @@ class BuilderBase:
             args.append('DMDA_STENCIL_BOX')
 
         # Global dimensions
-        args.extend(list(shape)[::-1])
+        args.extend([
+            Constant(name=f'{d.name}_size_glb', value=n, dtype=np.int32)
+            for d, n in zip(grid.dimensions, grid.shape, strict=True)
+        ][::-1])
         # No. of processors in each dimension
         if nspace_dims > 1:
-            args.extend(list(grid.distributor.topology)[::-1])
+            args.extend([
+                Constant(name=f'{d.name}_nprocs', value=n, dtype=np.int32)
+                for d, n in zip(grid.dimensions, grid.distributor.topology, strict=True)
+            ][::-1])
 
         # Number of degrees of freedom per node
         args.append(dmda.dofs if hasattr(dmda, 'dofs') else 1)
@@ -295,7 +301,7 @@ class BuilderBase:
 
         # Per-rank node counts
         if lc_arrays is not None:
-            args.extend(lc.indexed for lc in lc_arrays)
+            args.extend(lc_arrays)
         else:
             args.extend([Null] * nspace_dims)
 
@@ -523,10 +529,10 @@ class MultigridBuilderMixin:
 
         constrain_bc = self.field_data.constrain_bc
 
-        def _dmda_create_calls(i, shape=None):
+        def _dmda_create_calls(i, grid=None):
             calls = [
                 self._create_dmda(
-                    IndexedPointer(all_da, i), shape=shape, lc_arrays=lc[i]
+                    IndexedPointer(all_da, i), grid=grid, lc_arrays=lc[i]
                 ),
                 petsc_call('DMSetFromOptions', [IndexedPointer(all_da, i)]),
                 petsc_call('DMSetUp', [IndexedPointer(all_da, i)]),
@@ -545,7 +551,7 @@ class MultigridBuilderMixin:
         lc = self.solver_objs['lc']
         dmda_creates = _dmda_create_calls(0)
         for i, sublevel in enumerate(hierarchy.coarse_levels, start=1):
-            dmda_creates += _dmda_create_calls(i, shape=sublevel.shape)
+            dmda_creates += _dmda_create_calls(i, grid=sublevel)
 
         if constrain_bc:
             da_use_section = petsc_call(

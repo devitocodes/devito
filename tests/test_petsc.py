@@ -299,15 +299,17 @@ def test_dmda_create():
         op3 = Operator(petsc3, opt='noop')
 
     assert 'PetscCall(DMDACreate1d(PETSC_COMM_WORLD,DM_BOUNDARY_GHOSTED,' + \
-        '2,1,2,lx0,&da0));' in str(op1)
+        'x_size_glb,1,2,lx0,&da0));' in str(op1)
 
     assert 'PetscCall(DMDACreate2d(PETSC_COMM_WORLD,DM_BOUNDARY_GHOSTED,' + \
-        'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,2,2,1,1,1,4,ly0,lx0,&da0));' \
+        'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,y_size_glb,x_size_glb,' + \
+        'y_nprocs,x_nprocs,1,4,ly0,lx0,&da0));' \
         in str(op2)
 
     assert 'PetscCall(DMDACreate3d(PETSC_COMM_WORLD,DM_BOUNDARY_GHOSTED,' + \
-        'DM_BOUNDARY_GHOSTED,DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,6,5,4' + \
-        ',1,1,1,1,6,lz0,ly0,lx0,&da0));' in str(op3)
+        'DM_BOUNDARY_GHOSTED,DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,' + \
+        'z_size_glb,y_size_glb,x_size_glb,z_nprocs,y_nprocs,x_nprocs,' + \
+        '1,6,lz0,ly0,lx0,&da0));' in str(op3)
 
 
 class TestStruct:
@@ -1080,15 +1082,18 @@ class TestCoupledLinear:
 
         # Check the number of dofs in the DMDA for each field
         assert 'PetscCall(DMDACreate2d(PETSC_COMM_WORLD,DM_BOUNDARY_GHOSTED,' + \
-            'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,11,11,1,1,1,2,ly0,lx0,&da0));' \
+            'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,y_size_glb,x_size_glb,' + \
+            'y_nprocs,x_nprocs,1,2,ly0,lx0,&da0));' \
             in str(op1)
 
         assert 'PetscCall(DMDACreate2d(PETSC_COMM_WORLD,DM_BOUNDARY_GHOSTED,' + \
-            'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,11,11,1,1,2,2,ly0,lx0,&da0));' \
+            'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,y_size_glb,x_size_glb,' + \
+            'y_nprocs,x_nprocs,2,2,ly0,lx0,&da0));' \
             in str(op2)
 
         assert 'PetscCall(DMDACreate2d(PETSC_COMM_WORLD,DM_BOUNDARY_GHOSTED,' + \
-            'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,11,11,1,1,3,2,ly0,lx0,&da0));' \
+            'DM_BOUNDARY_GHOSTED,DMDA_STENCIL_BOX,y_size_glb,x_size_glb,' + \
+            'y_nprocs,x_nprocs,3,2,ly0,lx0,&da0));' \
             in str(op3)
 
     @skipif('petsc')
