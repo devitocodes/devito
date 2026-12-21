@@ -236,6 +236,24 @@ class FieldData:
     def space_order(self):
         return self.target.space_order
 
+    # TODO: Support targets with padding
+    @cached_property
+    def halo_width(self):
+        """
+        The width of the halo of the targets, which is the stencil width of the
+        `DMDA`, so that its local vectors have the same layout as the arrays of
+        the targets.
+        """
+        widths = {w for t in self.targets for d in t.space_dimensions
+                  for w in t._size_halo[d]}
+        # TODO: optimise, rethink this limitation
+        if len(widths) > 1:
+            raise ValueError(
+                "The halo of the targets of a `petscsolve` call must have the same width"
+                " on every side of every space Dimension."
+            )
+        return widths.pop()
+
     @property
     def targets(self):
         return as_tuple(self.target)

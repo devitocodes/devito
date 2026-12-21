@@ -291,10 +291,7 @@ class BuilderBase:
         # Number of degrees of freedom per node
         args.append(dmda.dofs if hasattr(dmda, 'dofs') else 1)
         # "Stencil width" -> size of overlap
-        # TODO: Instead, this probably should be
-        # extracted from field_data.target._size_outhalo?
-        stencil_width = self.field_data.space_order
-        args.append(stencil_width)
+        args.append(self.field_data.halo_width)
 
         # Per-rank node counts
         if lc_arrays is not None:
