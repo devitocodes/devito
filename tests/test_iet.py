@@ -9,14 +9,15 @@ from devito import (  # noqa
     Dimension, Eq, Function, Grid, Operator, TimeFunction, switchconfig
 )
 from devito.data import FULL
-from devito.ir import IMask, SymbolRegistry
+from devito.ir import DummyEq, IMask, Interval, IterationSpace, SymbolRegistry
 from devito.ir.iet import (
     Call, Callable, CGen, Conditional, Definition, Dereference, DeviceCall, DummyExpr,
     ElementalFunction, FindApplications, FindNodes, FindSymbols, Iteration, KernelLaunch,
     Lambda, List, Switch, Transformer, Uxreplace, filter_iterations, make_callable,
-    make_efunc, retrieve_iteration_tree
+    iet_build, iet_build_virtual, make_efunc, retrieve_iteration_tree
 )
 from devito.ir.iet.visitors import sorted_efuncs
+from devito.ir.stree import NodeExprs, NodeIteration, ScheduleTree
 from devito.ir.support import GuardExpr
 from devito.passes.iet.engine import Graph, reuse_efuncs
 from devito.passes.iet.languages.C import CDataManager
@@ -26,11 +27,36 @@ from devito.symbolics import (
     String
 )
 from devito.symbolics.extended_dtypes import c_complex
-from devito.tools import CustomDtype, as_tuple, dtype_to_ctype
+from devito.tools import CustomDtype, as_tuple, dtype_to_ctype, timed_region
 from devito.types import (
-    Array, Bundle, CustomDimension, LocalObject, Pointer, Symbol, Temp
+    Array, Bundle, CustomDimension, LocalObject, Pointer, Symbol, Temp, VirtualDimension
 )
 from devito.types.misc import FunctionMap
+
+
+def test_virtual_iteration():
+    """A virtual iteration can retain its identity without changing the code."""
+
+    class Stage(VirtualDimension):
+        pass
+
+    class StageBody(List):
+        pass
+
+    @iet_build_virtual.register(Stage)
+    def _(dim, body):
+        return StageBody(body=body)
+
+    stree = ScheduleTree()
+    for d in (VirtualDimension(name='v'), Stage(name='s')):
+        ispace = IterationSpace([Interval(d)])
+        loop = NodeIteration(ispace, stree)
+        NodeExprs([DummyEq(Symbol(name='a'), 1)], ispace, 0, {}, loop)
+
+    with timed_region('build'):
+        plain, stage = iet_build(stree).body
+    assert type(plain) is List and isinstance(stage, StageBody)
+    assert str(plain) == str(stage)
 
 
 def test_guard_expr_parameters():
