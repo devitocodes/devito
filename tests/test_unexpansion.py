@@ -91,9 +91,11 @@ class TestSymbolicCoeffs:
         assert w0.weights == w1.weights
         assert {w0.dtype, w1.dtype} == {np.float16, np.float32}
 
-    @pytest.mark.parametrize('so,h', [(2, 10.), (4, 3.), (4, 10.), (8, 10.), (12, 10.)])
+    @pytest.mark.parametrize('so,h', [
+        (2, 10.), (4, 3.), (4, 10.), (8, 10.), (12, 10.), (16, 10.)
+    ])
     def test_half_weights(self, so, h):
-        """Minimize the absolute sum of the stored weights for fixed FP16 pairs."""
+        """The FP16 second derivative gives zero on constants and two on `x**2`."""
         grid = Grid(shape=(21,), spacing=(h,))
 
         u = Function(name='u', grid=grid, space_order=so, dtype=np.float16)
@@ -107,19 +109,35 @@ class TestSymbolicCoeffs:
         w, = self._weights(op)
         values = np.array(w.weights, dtype=np.float64)
 
-        # Compare with independently rounded coefficients at the same spacing
-        mid = so // 2
-        exact = finite_diff_weights(2, range(-mid, mid+1), 0)[-1][-1]
-        rounded = np.float16(np.array(exact, dtype=np.float64) / grid.spacing[0]**2)
-        outer = np.delete(values, mid)
-        np.testing.assert_array_equal(outer, np.delete(rounded, mid))
+        # Sum in FP64 so FP16 accumulation cannot hide a residual
+        np.testing.assert_array_equal(values, values[::-1])
+        assert values.sum() == 0
 
-        # For the five-point stencil the residual is positive at h=3 and negative at h=10
-        assert values[mid] == np.float16(-outer.sum())
-        assert abs(values.sum()) <= abs(rounded.sum(dtype=np.float64))
+        x = h * np.arange(-so//2, so//2 + 1)
+        assert np.isclose(values @ x**2, 2, rtol=2*np.finfo(np.float16).eps)
+
+    @pytest.mark.parametrize('deriv', ['dxl', 'dxr'])
+    def test_half_biased_weights(self, deriv):
+        """Biased FP16 derivatives give zero on constants and one on `x`."""
+        grid = Grid(shape=(21,), spacing=(10.,), dtype=np.float16)
+
+        u = Function(name='u', grid=grid, space_order=4)
+        v = Function(name='v', grid=grid)
+
+        eq = Eq(v, getattr(u, deriv))
+
+        op = Operator(eq, opt=('advanced', {'expand': False}), subs=grid.spacing_map,
+                      sym_opt={'arithm-mode': 'fp16'})
+
+        w, = self._weights(op)
+        values = np.array(w.weights, dtype=np.float64)
+        assert values.sum() == 0
+
+        x = grid.spacing[0] * np.arange(len(values))
+        assert np.isclose(values @ x, 1, rtol=np.finfo(np.float16).eps)
 
     def test_custom_half_weights(self):
-        """Respect the explicit center even if the coefficients match Taylor's."""
+        """Round custom weights independently even when they match Taylor's."""
         grid = Grid(shape=(21,), spacing=(10.,), dtype=np.float16)
 
         u = Function(name='u', grid=grid, space_order=4)
@@ -132,7 +150,8 @@ class TestSymbolicCoeffs:
                       sym_opt={'arithm-mode': 'fp16'})
 
         w, = self._weights(op)
-        assert float(w.weights[2]) == float(np.float16(-2.5 / 100))
+        expected = np.float16(np.array(coeffs, dtype=np.float64) / 100)
+        np.testing.assert_array_equal(np.array(w.weights, dtype=np.float64), expected)
 
     def test_numeric_coeffs(self):
         grid = Grid(shape=(11, 11), extent=(10., 10.))

@@ -25,8 +25,7 @@ __all__ = [
 ]
 
 # Nine significant digits keep FP32 code generation deterministic. Twenty
-# keep FP64 literals within one ULP. For FP16, _evaluate_weights rounds
-# numeric coefficients to the nearest representable np.float16 value.
+# keep FP64 literals within one ULP. FP16 weights are rounded in _evaluate_weights.
 _PRECISION = {np.float32: 9, np.float64: 20, np.complex64: 9, np.complex128: 20}
 
 
@@ -307,16 +306,16 @@ def _evaluate_weights(weights, dtype, spacing, arithm_mode, spacing_map):
     Rounding `1/h` to FP16 before dividing by 12 gives `0.277587890625`.
     Rounding `1/(12*h)` only at the end gives `0.27783203125`.
 
-    A derivative should vanish on a constant field. For a generated stencil
-    `[a, b, c, b, a]`, Devito first rounds `a` and `b` to FP16. The center
-    that would make the sum zero, `-2*(a + b)`, may lie between two FP16
-    values. Choosing the nearest one minimizes the absolute sum for those
-    fixed pairs. If the user supplies the weights, Devito rounds `c` as given.
+    If `u` is 1 everywhere, computing `u.dx2` simply adds up the stencil
+    weights. They must sum to zero because the derivative of a constant is zero.
 
-    For the five-point second derivative at spacing 10, independently
-    rounding each coefficient to FP16 gives a sum of +1.14e-5. This can
-    amplify a constant field over repeated updates. Computing the center
-    from the rounded pairs gives -3.81e-6.
+    For a five-point stencil with `h_x = 10`, rounding each weight to FP16
+    independently gives a sum of `1.14e-5`. Changing the center weight alone
+    cannot cancel this error in FP16. Devito adjusts the center and the two
+    outermost weights so the stored weights sum to exactly zero.
+
+    At runtime, rounding during FP16 addition can still produce a small
+    nonzero result.
     """
     values = [sympify(w) for w in weights]
 
@@ -340,16 +339,38 @@ def _evaluate_weights(weights, dtype, spacing, arithm_mode, spacing_map):
     if not all(w.is_Number and w.is_real and abs(w) <= limit for w in values):
         return values, dtype
 
-    # Explicit and registered coefficients retain their supplied center
-    if isinstance(weights, TaylorWeights) and weights.has_dependent_center:
-        left = np.asarray(values[:len(values)//2], dtype=np.float16)
-
-        # The nearest FP16 center can still leave a residual of either sign
-        target = -2 * left.sum(dtype=np.float64)
-        center = np.float16(np.clip(target, -limit, limit))
-        rounded = [*left, center, *reversed(left)]
-    else:
-        rounded = np.asarray(values, dtype=np.float16)
+    # Round explicit and registered coefficients independently
+    rounded = np.asarray(values, dtype=np.float16)
+    if isinstance(weights, TaylorWeights) and weights.is_zero_sum:
+        _balance_weights(rounded, limit)
 
     # Keep exact zeros so that stencil lowering can omit those terms
     return [sympify(float(w)) if w else S.Zero for w in rounded], dtype
+
+
+def _balance_weights(weights, limit):
+    """
+    Restore the zero sum of rounded derivative weights in place.
+
+    Start with the largest weights and pass any rounding error on to
+    smaller weights, whose FP16 spacing is finer. For a symmetric stencil
+    `[a, b, c, b, a]`, adjust `c` first, then split the remaining correction
+    equally between the two copies of `b` and finally those of `a`.
+    """
+    residual = weights.sum(dtype=np.float64)
+    if residual == 0:
+        return
+
+    symmetric = np.array_equal(weights, weights[::-1])
+    n = (len(weights) + 1)//2 if symmetric else len(weights)
+
+    for i in np.argsort(-np.abs(weights[:n])):
+        j = len(weights) - 1 - i if symmetric else i
+        count = 1 if i == j else 2
+
+        # Measure the actual correction after rounding back to FP16
+        old = np.float64(weights[i])
+        weights[i] = weights[j] = np.clip(old - residual/count, -limit, limit)
+        residual += count * (weights[i] - old)
+        if residual == 0:
+            break
