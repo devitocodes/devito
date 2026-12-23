@@ -51,9 +51,11 @@ def _lower_index_derivatives(clusters, **kwargs):
     for c in clusters:
         exprs = []
         for e in c.exprs:
-            # Optimization 1: if the LHS is already a Symbol, then surely it's
-            # usable as a temporary for one of the IndexDerivatives inside `e`
-            reusable = {e.lhs} if e.lhs.is_Symbol and e.operation is None else set()
+            # Optimization 1: a mutable scalar can accumulate an IndexDerivative.
+            # A const scalar (e.g. a CIRE alias) needs a separate accumulator.
+            reusable = set()
+            if e.lhs.is_Symbol and e.operation is None and not e.lhs.is_const:
+                reusable.add(e.lhs)
 
             expr, v = _core(e, c, c.ispace, weights, reusable, mapper, **kwargs)
 

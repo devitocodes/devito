@@ -1228,6 +1228,24 @@ class TestTwoStageEvaluation:
         assert increment.lhs == init.lhs
         assert (init.lhs == out) == reuse
 
+    def test_index_derivative_const_output(self):
+        grid = Grid((10,))
+        x, = grid.dimensions
+        i = StencilDimension('i', 0, 2)
+        v = Temp(name='v', dtype=np.float32)
+        out = Temp(name='out', dtype=np.float32, is_const=True)
+        w = Weights(name='w', dimensions=i, initvalue=[-1., 0., 1.])
+        ideriv = IndexDerivative(w[i]*v, {x: i})
+
+        # A scalar CIRE alias is initialized once, after the reduction.
+        clusters, _, _ = _lower_index_derivatives(
+            [Cluster(Eq(out, ideriv))], sregistry=SymbolRegistry(), subs={}
+        )
+        init, increment, assign = (c.exprs[0] for c in clusters)
+        assert not init.lhs.is_const
+        assert init.lhs == increment.lhs == assign.rhs
+        assert assign.lhs == out
+
     def test_index_derivative_incompatible_reuse(self):
         grid = Grid((10,))
         x, = grid.dimensions
