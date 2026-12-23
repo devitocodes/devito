@@ -639,18 +639,11 @@ def _semantical_eq_loc_indices(hsf0, hsf1):
     if hsf0.loc_indices != hsf1.loc_indices:
         return False
 
-    for v0, v1 in zip(hsf0.loc_values, hsf1.loc_values, strict=False):
-        if v0 is v1:
-            continue
+    # Special case: they might be syntactically different, but semantically
+    # equivalent, e.g., `t0` and `t1` with same modulus 1. Compared as sets, not
+    # pairwise, as `hsf0` may span several Functions, e.g. `{t0, t3}` against
+    # `{t3}`, and the order of a set may differ between MPI ranks
+    def nontrivial(values):
+        return {v for v in values if getattr(v, 'modulo', None) != 1}
 
-        # Special case: they might be syntactically different, but semantically
-        # equivalent, e.g., `t0` and `t1` with same modulus
-        try:
-            if v0.modulo == v1.modulo == 1:
-                continue
-        except AttributeError:
-            return False
-
-        return False
-
-    return True
+    return nontrivial(hsf0.loc_values) == nontrivial(hsf1.loc_values)

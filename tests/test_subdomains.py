@@ -49,6 +49,35 @@ class TestSubDomains:
                                          sregistry=SymbolRegistry())[0]
         assert str(expr.rhs) == 'iy + io_y + (ix + io_x)*f[ix + 1, iy + 1]'
 
+    def test_function_dim_value(self):
+        """
+        Test that the SubDimensions of a SubDomain, of a Function on it and of a
+        SubDomainSet are also global indices when used as an expression.
+        """
+        class sd0(SubDomain):
+            name = 'd0'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: ('middle', 1, 6), y: ('middle', 1, 1)}
+
+        class sds0(SubDomainSet):
+            name = 'sds0'
+
+        grid = Grid(shape=(10, 10))
+        s_d0 = sd0(grid=grid)
+        bounds = (np.array([1, 2]), np.array([3, 1]), np.array([1, 1]), np.array([1, 1]))
+        s_ds0 = sds0(N=2, bounds=bounds, grid=grid)
+        f = Function(name='f', grid=s_d0, dtype=np.int32)
+        g = Function(name='g', grid=grid, dtype=np.int32)
+
+        eqs = [Eq(g, f.dimensions[0]*f, subdomain=s_d0),
+               Eq(g, s_d0.dimensions[0], subdomain=s_d0),
+               Eq(g, s_ds0.dimensions[0], subdomain=s_ds0)]
+        with timed_region('x'):
+            exprs = Operator._lower_exprs(eqs, options={}, sregistry=SymbolRegistry())
+        assert all('ix + io_x' in str(i.rhs) for i in exprs)
+
     def test_multiple_middle(self):
         """
         Test Operator with two basic 'middle' subdomains defined.
@@ -2079,6 +2108,38 @@ class TestSubDomainFunctionsParallel:
         halo[u._mask_domain] = False
         assert np.all(data[halo] == -1)
 
+    @pytest.mark.parallel(mode=[(2, 'basic'), (2, 'diag2'), (2, 'full')])
+    def test_halo_empty_rank_mpi(self, mode):
+        """
+        Check that a Function on a SubDomain has the same halo on a rank holding
+        none of the SubDomain, so that a stencil access to it doesn't shrink the
+        iteration bounds of the whole Operator there. An injection, with a point
+        on that rank outside the SubDomain, only writes the point within it.
+        """
+        grid = Grid(shape=(11, 11), extent=(10., 10.), topology=(2, 1))
+        # Only held by rank 0
+        reduced_domain = ReducedDomain(('middle', 0, 7), None, grid=grid)
+
+        f = Function(name='f', grid=reduced_domain, space_order=2)
+        g = Function(name='g', grid=reduced_domain)
+        h = Function(name='h', grid=grid)
+        src = SparseFunction(name='src', grid=grid, npoint=2)
+        src.coordinates.data[:] = np.array([[1., 5.], [8., 5.]])
+        src.data[:] = 1.
+
+        Operator([Eq(g, f.dy, subdomain=reduced_domain), Eq(h, 1)]
+                 + src.inject(field=f, expr=src)).apply()
+
+        # Collective, so that no rank waits on one that failed
+        comm = grid.distributor.comm
+        assert comm.allreduce(np.count_nonzero(h.data != 1)) == 0
+        halos = comm.allgather(tuple(tuple(i) for i in f._size_halo))
+        assert all(i == halos[0] for i in halos)
+        assert comm.allreduce(np.count_nonzero(f.data_with_halo)) == 1
+        assert comm.allreduce(np.sum(f.data)) == 1
+        if comm.rank == 1:
+            assert f.data_with_halo.size == 0
+
     def set_indices(data):
         """
         Set up individual indices for indexing/slicing check.
@@ -2435,6 +2496,36 @@ class TestSubDomainArguments:
         with pytest.raises(InvalidArgument,
                            match='Cannot override SubDimension thickness'):
             op.arguments(**{concrete.ltkn.name: 17})
+
+    def test_stale_function(self):
+        """A Function on a SubDomain of a smaller Grid is rejected"""
+        class Interior(SubDomain):
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: x, y: ('middle', 8, 8)}
+
+        def build(shape):
+            grid = Grid(shape=shape)
+            u = TimeFunction(name='u', grid=grid)
+            f = Function(name='f', grid=Interior(grid=grid))
+            f.data[:] = 1
+            return u, f
+
+        u0, f0 = build((16, 32))
+        u1, f1 = build((16, 48))
+
+        op = Operator(Eq(u0.forward, u0 + f0, subdomain=f0.grid),
+                      name='stale_function')
+
+        with pytest.raises(InvalidArgument, match='`f`'):
+            op.apply(time_M=0, u=u1)
+        assert np.all(u1.data == 0)
+
+        op.apply(time_M=0, u=u1, f=f1)
+        assert np.all(u1.data[1, :, 8:-8] == 1)
+        assert np.all(u1.data[1, :, :8] == 0)
+        assert np.all(u1.data[1, :, -8:] == 0)
 
     def test_thickness_overrides(self):
         grid = Grid(shape=(32,))

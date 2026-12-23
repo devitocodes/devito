@@ -1127,7 +1127,8 @@ class TestStreaming:
         op1 = Operator(eqns, opt=('buffering', 'tasking', 'orchestrate'))
 
         # Check generated code -- thanks to buffering only expect 1 lock!
-        assert len(retrieve_iteration_tree(op0)) == 2
+        # 'superset', as the guard of the SubDomain nest adds a `time`-only section
+        assert len(retrieve_iteration_tree(op0, mode='superset')) == 2
         assert len(retrieve_iteration_tree(op1)) == 3
         symbols = FindSymbols().visit(op1)
         assert len([i for i in symbols if isinstance(i, Lock)]) == 1
@@ -1166,7 +1167,8 @@ class TestStreaming:
                                    'npthreads': 1}))
 
         # Check generated code -- thanks to buffering only expect 1 lock!
-        assert len(retrieve_iteration_tree(op0)) == 2
+        # 'superset', as the guard of the SubDomain nest adds a `time`-only section
+        assert len(retrieve_iteration_tree(op0, mode='superset')) == 2
         assert len(retrieve_iteration_tree(op1)) == 4
         assert len(retrieve_iteration_tree(op2)) == 3
         symbols = FindSymbols().visit(op1)
