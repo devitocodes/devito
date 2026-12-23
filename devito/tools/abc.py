@@ -170,6 +170,12 @@ class Pickable(Reconstructable):
     ``__reduce_ex__ = Pickable.__reduce_ex__`` depending on the MRO.
     """
 
+    __rignored__ = ()
+    """
+    Tuple of instance attribute names omitted from pickling.
+    E.g., `__rignored__ = ('_C_ctype',)` discards a process-local cached type.
+    """
+
     @property
     def _pickle_rargs(self):
         """
@@ -216,6 +222,15 @@ class Pickable(Reconstructable):
 
     def __reduce_ex__(self, proto):
         ret = object.__reduce_ex__(self, proto)
+
+        ignored = self.__rignored__
+        if ignored:
+            state = ret[2] if len(ret) > 2 else None
+            if state is None:
+                state = self.__dict__
+            state = {k: v for k, v in state.items() if k not in ignored}
+            ret = (*ret[:2], state, *ret[3:])
+
         reconstructor = self._pickle_reconstructor
         if reconstructor is None:
             return ret

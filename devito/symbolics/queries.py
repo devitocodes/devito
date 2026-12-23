@@ -23,6 +23,7 @@ __all__ = [
     'q_multivar',
     'q_negative',
     'q_positive',
+    'q_reciprocal',
     'q_routine',
     'q_symbol',
     'q_terminal',
@@ -77,6 +78,14 @@ def q_terminal(expr):
 
 def q_routine(expr):
     return expr.is_Function and not isinstance(expr, AbstractFunction)
+
+
+def q_reciprocal(expr):
+    """A commutative power with a negative rational exponent, e.g. `1/sqrt(x)`."""
+    return (expr.is_Pow and
+            expr.is_commutative and
+            expr.exp.is_Rational and
+            expr.exp.is_negative)
 
 
 def q_terminalop(expr, depth=0):

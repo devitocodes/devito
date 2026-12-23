@@ -9,8 +9,8 @@ from devito.ir.support import (
 )
 from devito.symbolics import search
 from devito.tools import (
-    DAG, CacheInstances, as_mapper, as_tuple, flatten, frozendict, memoized_func,
-    timed_pass
+    DAG, CacheInstances, all_equal, as_mapper, as_tuple, flatten, frozendict,
+    memoized_func, timed_pass
 )
 
 __all__ = ['fuse']
@@ -254,7 +254,11 @@ class Fusion(Queue):
         # Are there any ClusterGroups that could potentially be topologically
         # reordered? If not, do not waste time
         groups = as_mapper(cgroups, key=lambda cg: self._key(cg).strict)
-        if len(groups) in (1, len(cgroups)):
+        if len(groups) == len(cgroups):
+            return ClusterGroup(cgroups, prefix)
+
+        # Even with identical strict keys, grouping shared reads can save barriers
+        if len(groups) == 1 and all_equal(self._key(cg).weak for cg in cgroups):
             return ClusterGroup(cgroups, prefix)
 
         remaining = {k: set(v) for k, v in groups.items()}

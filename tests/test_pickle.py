@@ -14,7 +14,7 @@ from devito import (
 from devito.data import LEFT
 from devito.finite_differences.tools import centered, direct, left, right, transpose
 from devito.ir import (
-    Backward, Forward, GuardBound, GuardBoundNext, GuardFactor, GuardOverflow
+    Backward, CGen, Forward, GuardBound, GuardBoundNext, GuardFactor, GuardOverflow
 )
 from devito.mpi.halo_scheme import Halo
 from devito.mpi.routines import (
@@ -25,10 +25,11 @@ from devito.symbolics import (
     as_long, indexify, pow_to_mul
 )
 from devito.symbolics.unevaluation import Mod
-from devito.tools import EnrichedTuple
+from devito.tools import CustomDtype, EnrichedTuple, Pickable
 from devito.types import (
     Array, ComponentAccess, CustomDimension, DefaultDimension, DeviceID, FIndexed,
-    Indirection, Lock, NPThreads, PointerArray, PThreadArray, Region, Scalar, SharedData
+    Indirection, Lock, NPThreads, Pointer, PointerArray, PThreadArray, Region, Scalar,
+    SharedData
 )
 from devito.types import Symbol as dSymbol
 from devito.types import TempFunction, ThreadID, Timer
@@ -74,6 +75,51 @@ class TestBasic:
 
         assert s0 == new_s0
         assert s1 == new_s1
+
+    @pytest.mark.parametrize('protocol', [0, pickle0.HIGHEST_PROTOCOL])
+    def test_ignored_state(self, pickle, protocol):
+        obj = Pickable()
+        obj.__rignored__ = ('cache',)
+        obj.cache = lambda: None
+        obj.value = 3
+
+        restored = pickle.loads(pickle.dumps(obj, protocol=protocol))
+
+        assert restored.value == obj.value
+        assert 'cache' not in restored.__dict__ and 'cache' in obj.__dict__
+
+    def test_indexed_cached_ctype(self, pickle):
+        grid = Grid(shape=(4, 4))
+        f = Function(name='f', grid=grid)
+        indexed = f.indexed
+        ctype = indexed._C_ctype
+
+        restored = pickle.loads(pickle.dumps(indexed))
+        assert restored.function.name == f.name
+        assert restored.function.dtype == f.dtype
+        assert restored._C_ctype == ctype
+
+    @pytest.mark.parametrize('dtype,stars,expected', [
+        (ctypes.c_void_p, None, 'void *'),
+        (np.float32, '*', 'float*'),
+        (np.float32, '**', 'float**'),
+        (np.float32, '***', 'float***'),
+        (ctypes.c_float, '*', 'float*'),
+        ('cufftHandle', None, 'cufftHandle'),
+        (CustomDtype('float'), '*', 'float*'),
+        (CustomDtype('float', modifier='*'), None, 'float*'),
+        (CustomDtype('handle', template=('int',)), None, 'handle<int>'),
+    ])
+    def test_typed_pointer(self, pickle, dtype, stars, expected):
+        p = Pointer(name='p', dtype=dtype, stars=stars,
+                    liveness='eager', scope='shared')
+        assert p.dtype is dtype
+
+        restored = pickle.loads(pickle.dumps(p))
+        assert restored.name == p.name
+        assert restored.dtype == dtype and restored.stars == p.stars
+        assert CGen()._gen_value(restored, 2).typename.strip() == expected
+        assert restored.liveness == p.liveness and restored.scope == p.scope
 
     def test_constant(self, pickle):
         c = Constant(name='c')
