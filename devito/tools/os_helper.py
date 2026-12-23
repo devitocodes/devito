@@ -1,9 +1,9 @@
 import os
 from contextlib import suppress
 from pathlib import Path
-from tempfile import gettempdir, mkstemp
+from tempfile import mkstemp
 
-__all__ = ['atomic_write', 'change_directory', 'make_tempdir']
+__all__ = ['atomic_write', 'change_directory', 'make_cache_dir']
 
 
 class change_directory:
@@ -25,16 +25,14 @@ class change_directory:
         os.chdir(self.savedPath)
 
 
-def make_tempdir(prefix=None):
-    """Create a temporary directory having a deterministic name. The directory
-    is created within the default OS temporary directory."""
-    if prefix is None:
-        name = f'devito-uid{os.getuid()}'
-    else:
-        name = f'devito-{str(prefix)}-uid{os.getuid()}'
-    tmpdir = Path(gettempdir()).joinpath(name)
-    tmpdir.mkdir(parents=True, exist_ok=True)
-    return tmpdir
+def make_cache_dir(prefix=None):
+    """Create a cache directory for Devito generated files"""
+    from devito import configuration
+
+    name = f'{str(prefix) + "-" if prefix is not None else ""}uid{os.getuid()}'
+    cache_dir = configuration['cache-dir']/name
+    cache_dir.mkdir(exist_ok=True)
+    return cache_dir
 
 
 def atomic_write(path, data, mode='w', *, overwrite=True):
