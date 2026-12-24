@@ -8,7 +8,7 @@ from devito.ir.support import (
     AFFINE, PARALLEL, PARALLEL_IF_ATOMIC, PARALLEL_IF_PVT, SKEWABLE, TILABLE, Interval,
     IntervalGroup, IterationSpace, Scope
 )
-from devito.passes import is_on_device
+from devito.passes import is_on_device, step
 from devito.symbolics import search, uxreplace, xreplace_indices
 from devito.tools import (
     UnboundedMultiTuple, UnboundTuple, as_mapper, as_tuple, filter_ordered, flatten,
@@ -530,6 +530,7 @@ class BlockSizeGenerator:
             else:
                 self.umt_reduce = UnboundTuple(*par_tile.default, 1)
 
+    @step(name='schedule_par_tile')
     def schedule(self, dims, clusters):
         unbound = False
 
