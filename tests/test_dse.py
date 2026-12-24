@@ -863,7 +863,11 @@ class TestAliases:
         arrays = [i for i in FindSymbols().visit(bns['x0_blk0']) if i.is_Array]
         assert len(arrays) == 2
         assert len(FindNodes(VExpanded).visit(pbs['x0_blk0'])) == 2
-        check_array(arrays[0], ((1, 0), (1, 1), (0, 0)), (xs+1, ys+2, zs), rotate)
+        if rotate:
+            check_array(arrays[0], ((1, 0), (1, 1), (0, 0)), (xs+1, ys+2, zs), rotate)
+        else:
+            # Computed only where it is read, at `y-1` and `y`
+            check_array(arrays[0], ((1, 0), (1, 0), (0, 0)), (xs+1, ys+1, zs))
         check_array(arrays[1], ((1, 0), (1, 1), (0, 0)), (xs+1, ys+2, zs), rotate)
 
         # Check numerical output
@@ -2312,6 +2316,40 @@ class TestAliases:
         op1.apply(time_M=2, u=u1)
         assert np.isclose(norm(u), norm(u1), rtol=1e-10)
 
+    def test_computed_where_read(self):
+        """
+        The temporaries of a cross derivative are computed only along the Dimension
+        each is read along, not over the halo of the other.
+        """
+        grid = Grid(shape=(16, 16))
+
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        u1 = TimeFunction(name='u1', grid=grid, space_order=4)
+        c = Function(name='c', grid=grid, space_order=4)
+        c.data_with_halo[:] = \
+            np.linspace(1, 2, c.data_with_halo.size).reshape(c.shape_with_halo)
+        for f in (u, u1):
+            f.data_with_halo[:] = \
+                np.linspace(-1, 1, f.data_with_halo.size).reshape(f.shape_with_halo)
+
+        op0 = Operator(Eq(u.forward, (c*u.dx).dy + (c*u.dy).dx), opt='noop')
+        op1 = Operator(Eq(u1.forward, (c*u1.dx).dy + (c*u1.dy).dx),
+                       opt=('advanced', {'openmp': False}))
+
+        # `c*u.dy`, read along `x`, over the halo along `x` only, and `c*u.dx`, read
+        # along `y`, a single row over the halo along `y`
+        xs, ys = get_params(op1, 'x0_blk0_size', 'y_size')
+        arrays = [i for i in FindSymbols().visit(op1) if i.is_Array]
+        assert len(arrays) == 2
+        block, = [i for i in arrays if len(i.dimensions) == 2]
+        row, = [i for i in arrays if len(i.dimensions) == 1]
+        check_array(block, ((2, 2), (0, 0)), (xs+4, ys))
+        check_array(row, ((2, 2),), (ys+4,))
+
+        op0.apply(time_M=1)
+        op1.apply(time_M=1)
+        assert np.isclose(norm(u), norm(u1), rtol=1e-5)
+
     def test_maxpar_option_v3(self):
         """
         Another test for the compiler option `cire-maxpar='basic'`.
@@ -2329,11 +2367,11 @@ class TestAliases:
         xs, ys = get_params(op, 'x0_blk0_size', 'y_size')
         arrays = [i for i in FindSymbols().visit(op) if i.is_Array]
         assert len(arrays) == 2
-        check_array(arrays[0], ((2, 2), (2, 2)), (xs+4, ys+4))
-        check_array(arrays[1], ((2, 2), (2, 2)), (xs+4, ys+4))
+        # Each computed only along the Dimension it is read along
+        check_array(arrays[0], ((2, 2), (0, 0)), (xs+4, ys))
+        check_array(arrays[1], ((0, 0), (2, 2)), (xs, ys+4))
         prefix = ['t'] if 'openmp' in configuration['language'] else []
-        assert_structure(op, prefix + ['t,x0_blk0,x,y', 't,x0_blk0,x,y'],
-                         't,x0_blk0,x,y,x,y')
+        assert_structure(op, prefix + ['t,x0_blk0,x,y']*3, 't,x0_blk0,x,y,x,y,x,y')
 
     @pytest.mark.parametrize('rotate', [False, True])
     def test_blocking_options(self, rotate):
@@ -2756,10 +2794,11 @@ class TestAliases:
 
         _ = op.cfunction
 
+        # `a.dy`, read along `z` only, computed apart along it
         assert_structure(
             op,
-            ['t,x0_blk0,y0_blk0,x,y,z', 't,x0_blk0,y0_blk0,x,y,z'],
-            'tx0_blk0y0_blk0xyzyz'
+            ['t,x0_blk0,y0_blk0,x,y,z']*3,
+            'tx0_blk0y0_blk0xyzyzz'
         )
 
     def test_split_cond(self):
@@ -3293,7 +3332,8 @@ class TestTTIv2:
         _, pbs = assert_blocking(op, {'x0_blk0'})
         arrays = FindNodes(VExpanded).visit(pbs['x0_blk0'])
         assert len(arrays) == 4
-        assert all(len(i.pointee.shape) == 2 for i in arrays)  # Expected 2D arrays
+        # Two read along `y` and `z`, two along `z` only
+        assert sorted(len(i.pointee.shape) for i in arrays) == [1, 1, 2, 2]
         sections = list(op._profiler._sections.values())
         assert len(sections) == 2
         assert sections[0].sops == 4
