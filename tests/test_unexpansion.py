@@ -578,8 +578,10 @@ class Test2Pass:
         xs, ys, zs = get_params(op, 'x0_blk0_size', 'y0_blk0_size', 'z_size')
         arrays = get_arrays(op)
         assert len(arrays) == 2
-        check_array(arrays[0], ((8, 8), (0, 0), (8, 8)), (xs+16, ys, zs+16))
-        check_array(arrays[1], ((8, 8), (0, 0), (8, 8)), (xs+16, ys, zs+16))
+        # Each computed only along the Dimension it is read along: `u.dy` along `x`,
+        # `u.dy2` along `z`, a single column
+        check_array(arrays[0], ((8, 8), (0, 0), (0, 0)), (xs+16, ys, zs))
+        check_array(arrays[1], ((8, 8),), (zs+16,))
 
 
 def tti_sa_eqns(grid):
