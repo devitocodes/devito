@@ -622,6 +622,28 @@ class TestFD:
         b = np.dot(g_deriv.data.reshape(-1), f.data.reshape(-1))
         assert np.isclose(1 - a/b, 0, atol=1e-5)
 
+    @pytest.mark.parametrize('so', [2, 4, 8])
+    @pytest.mark.parametrize('source, target', [(False, False), (False, True),
+                                                (True, False), (True, True)])
+    def test_fd_adjoint_staggered(self, so, source, target):
+        """The transpose of a staggered derivative, placed by its equation."""
+        grid = Grid(shape=(48,), extent=(47.,), dtype=np.float64)
+        x, = grid.dimensions
+        kwargs = {'grid': grid, 'space_order': so, 'dtype': np.float64}
+        f, g_deriv = (Function(name=n, staggered=x if source else None, **kwargs)
+                      for n in ('f', 'gd'))
+        g, f_deriv = (Function(name=n, staggered=x if target else None, **kwargs)
+                      for n in ('g', 'fd'))
+        rng = np.random.default_rng(0)
+        for u in (f, g):
+            u.data[10:-10] = rng.standard_normal(28)
+
+        Operator([Eq(f_deriv, f.dx), Eq(g_deriv, g.dx.T)]).apply()
+
+        a = np.dot(f_deriv.data, g.data)
+        b = np.dot(f.data, g_deriv.data)
+        assert np.isclose(a, b, rtol=1e-12, atol=0)
+
     @pytest.mark.parametrize('dtype', [np.float32, np.float64])
     @pytest.mark.parametrize('shift, ndim', [(None, 2), (.5, 2), (.5, 3),
                                              ((.5, .5, .5), 3)])
@@ -976,6 +998,17 @@ class TestFD:
         Operator(Eq(v, u.dx2)).apply()
 
         assert np.allclose(v.data[so//2:-so//2], 2., rtol=0, atol=1e-10)
+
+    def test_interp_missing_dimension(self):
+        """A factor is interpolated to `x0` only along the Dimensions it has."""
+        grid = Grid(shape=(6, 6, 6))
+        x, y, z = grid.dimensions
+        h = Function(name='h', grid=grid, dimensions=(z,), shape=(6,), space_order=2)
+        f = TimeFunction(name='f', grid=grid, space_order=2, staggered=z)
+        x0 = {x: x, y: y, z: z + z.spacing/2}
+        derivative = (h*f).dx(x0=x0).evaluate
+        assert all(i.function is not h or i.indices[0] in (z, z + 1)
+                   for i in retrieve_indexed(derivative))
 
 
 class TestWeights:

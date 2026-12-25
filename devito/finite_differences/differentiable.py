@@ -552,7 +552,11 @@ def highest_priority(diff_op, candidates=None):
     # priority appear
     # `deep_priority`, not `_fd_priority`: an `Add` or `Mul` reports a generic
     # fallback, so operands would tie and `sorted` would pick on argument order
-    prio = lambda x: (deep_priority(x), len(x.dimensions))
+    # An object has no location along the Dimensions it is missing, so those
+    # missing the fewest of the product's come first
+    dims = {d.root for a in args_diff for d in a.dimensions}
+    prio = lambda x: (-len(dims - {d.root for d in x.dimensions}), deep_priority(x),
+                      len(x.dimensions))
     prio_func = sorted(args_diff, key=prio, reverse=True)[0]
 
     # The highest priority must be a Function
@@ -1686,11 +1690,15 @@ def _(expr, x0, **kwargs):
     oa, ia = split(expr._args_diff,
                    lambda a: isinstance(a, sympy.Derivative) or test0(a))
     oa = oa + tuple(a for a in expr.args if a not in expr._args_diff)
+    if not ia:
+        return expr
 
-    # Interpolate the necessary args
+    # Interpolate the necessary args, along the Dimensions they have
+    iexpr = expr.func(*ia)
+    x0 = {d: i for d, i in x0.items() if d in iexpr.dimensions}
     d_dims = tuple((d, 0) for d in x0)
     fd_order = tuple(expr.interp_order for d in x0)
-    iexpr = expr.func(*ia).diff(*d_dims, fd_order=fd_order, x0=x0, **kwargs)
+    iexpr = iexpr.diff(*d_dims, fd_order=fd_order, x0=x0, **kwargs)
 
     return expr.func(iexpr, *oa)
 
