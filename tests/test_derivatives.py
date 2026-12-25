@@ -977,6 +977,38 @@ class TestFD:
 
         assert np.allclose(v.data[so//2:-so//2], 2., rtol=0, atol=1e-10)
 
+    @pytest.mark.parametrize('deriv,stagg,deriv_order', [
+        ('f.dx2', True, 2),
+        ('f.dx2(x0=x + h_x/2)', False, 2),
+        ('f.dx2(fd_order=1)', False, 2),
+        ('f.diff(x, x, x)', False, 3),
+        ('f.diff(x, x, x, x)', False, 4),
+        ('f.diff(x, x, x)(x0=x + h_x/2)', False, 3),
+    ])
+    def test_underresolved_stencil(self, deriv, stagg, deriv_order):
+        """
+        A stencil with fewer than `deriv_order + 1` points has all-zero weights,
+        so it must be widened instead of silently evaluating to zero, e.g. the
+        second derivative of a staggered Function at the nodes with
+        `space_order=2`. The derivative of `x**deriv_order` is exact.
+        """
+        grid = Grid(shape=(31,), extent=(3.,), dtype=np.float64)
+        x = grid.dimensions[0]
+        h_x = x.spacing  # noqa: F841
+        f = Function(name='f', grid=grid, space_order=2,
+                     staggered=x if stagg else None)
+        u = Function(name='u', grid=grid, space_order=2)
+
+        coords = np.linspace(0., 3., 31) + (.05 if stagg else 0.)
+        f.data[:] = coords**deriv_order
+
+        expr = eval(deriv)
+        assert expr.evaluate != 0
+        Operator(Eq(u, expr)).apply()
+
+        expected = np.prod(range(1, deriv_order + 1))
+        assert np.allclose(u.data[4:-4], expected, rtol=0, atol=1e-6)
+
 
 class TestWeights:
 
