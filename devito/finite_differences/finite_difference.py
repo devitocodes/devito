@@ -224,6 +224,15 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
     # Expand short time stencils to simplify buffering and streaming
     expand = True if dim.is_Time else expand
 
+    # A derivative along a Dimension derived from one that indexes `expr`, e.g.
+    # along `xi` for `x` on a CurvilinearGrid, is taken along the indexing one
+    dimensions = getattr(expr, 'dimensions', ())
+    if dim not in dimensions:
+        indexed = next((d for d in dimensions if d.root is dim.root), dim)
+        x0 = {indexed if d is dim else d: sympify(v).subs(dim, indexed)
+              for d, v in (x0 or {}).items()}
+        dim = indexed
+
     # Weights by row, which vary along `dim` as Function-valued weights do
     rows = weights if isinstance(weights, RowWeights) else None
     weights = None if rows is not None else weights
