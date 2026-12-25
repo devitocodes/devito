@@ -7,9 +7,11 @@ from sympy import Or
 
 from devito import (
     Buffer, CondEq, ConditionalDimension, Constant, Eq, Function, Grid, Inc, Operator,
-    SpaceDimension, SubDomain, SubGrid, TimeFunction, switchconfig
+    PrecomputedSparseFunction, SpaceDimension, SparseFunction, SubDomain, SubGrid,
+    TimeFunction, switchconfig
 )
-from devito.ir.iet import Conditional, Expression, FindNodes, Iteration
+from devito.ir.iet import Conditional, Expression, FindNodes, FindSymbols, Iteration
+from devito.mpi import MPI
 from devito.symbolics import retrieve_indexed
 from devito.tools import as_tuple
 from devito.types.dimension import SubsamplingOffset
@@ -841,11 +843,109 @@ class TestSubGrid:
 
         assert np.allclose(d.data[1:-1, 1:-1], 3., atol=1e-4)
 
+    @pytest.mark.parametrize('so', [4, 8])
+    @pytest.mark.parametrize('shape,factor,opt', [
+        ((33, 33), 2, 'noop'),
+        ((33, 33), 2, 'advanced'),
+        ((33, 33), (2, 3), 'advanced'),
+        ((33, 33), (2, 3), ('advanced', {'blockrelax': True})),
+        ((17, 17, 17), (2, 2, 4), 'advanced'),
+    ])
+    def test_high_order_derivatives(self, so, shape, factor, opt):
+        """
+        Stencils reaching beyond the adjacent SubGrid points match those on a
+        plain Grid of the same shape and extent, also once CIRE kicks in.
+        """
+        sub = SubGrid(Grid(shape=shape), factor=factor)
+        plain = Grid(shape=sub.shape, extent=sub.extent)
+
+        results = []
+        for grid, o in ((sub, opt), (plain, 'noop')):
+            u = Function(name='u', grid=grid, space_order=so)
+            v = Function(name='v', grid=grid, space_order=so)
+            u.data[:] = np.sin(np.arange(u.data.size).reshape(u.shape)/7.)
+
+            op = Operator(Eq(v, u.laplace + u.dx.dy), opt=o)
+            op.apply()
+            results.append(np.array(v.data))
+
+            if grid is sub and opt != 'noop':
+                assert any(i.is_Array for i in FindSymbols().visit(op))
+
+        assert np.abs(results[0] - results[1]).max() <= 1e-6*np.abs(results[1]).max()
+
+    @pytest.mark.parametrize('opt', [
+        'noop', 'advanced',
+        ('advanced', {'blockrelax': True, 'cire-block-temps': False}),
+    ])
+    def test_subdomain_high_order(self, opt):
+        """As above, for Functions on a SubDomain of the SubGrid."""
+        sub = SubGrid(Grid(shape=(33, 33)), factor=2)
+        plain = Grid(shape=sub.shape, extent=sub.extent)
+
+        results = []
+        for grid, o in ((sub, opt), (plain, 'noop')):
+            middle = Middle(grid=grid)
+            u = Function(name='u', grid=middle, space_order=4)
+            v = Function(name='v', grid=middle, space_order=4)
+            u.data[:] = np.sin(np.arange(u.data.size).reshape(u.shape)/7.)
+
+            Operator(Eq(v, u.laplace + u.dx.dy), opt=o).apply()
+            results.append(np.array(v.data))
+
+        assert np.abs(results[0] - results[1]).max() <= 1e-6*np.abs(results[1]).max()
+
+    @pytest.mark.parametrize('interpolation', ['linear', 'sinc', 'precomputed'])
+    @pytest.mark.parametrize('subdomain', [False, True])
+    def test_sparse_matches_plain(self, interpolation, subdomain):
+        """
+        Interpolation and injection on a SubGrid match those on a plain Grid of
+        the same shape and extent, including in the last cell and at the corners.
+        """
+        sub = SubGrid(Grid(shape=(33, 33), extent=(32., 32.)), factor=2)
+        plain = Grid(shape=sub.shape, extent=sub.extent)
+        coords = np.array([[5., 5.], [12.5, 5.], [29., 29.], [31.9, 7.],
+                           [32., 32.], [32., 5.], [0., 0.]])
+        npoint = len(coords)
+
+        results = []
+        for grid in (sub, plain):
+            target = Middle(grid=grid) if subdomain else grid
+            u = Function(name='u', grid=target, space_order=4)
+            v = Function(name='v', grid=target, space_order=4)
+            u.data[:] = np.sin(np.arange(u.data.size).reshape(u.shape)/7.)
+
+            if interpolation == 'precomputed':
+                gridpoints = np.minimum(coords // np.array(grid.spacing),
+                                        np.array(grid.shape) - 2).astype(np.int32)
+                coeffs = np.random.default_rng(0).uniform(size=(npoint, 2, 2))
+                kwargs = {'r': 2, 'gridpoints': gridpoints,
+                          'interpolation_coeffs': coeffs.astype(np.float32)}
+                sf = PrecomputedSparseFunction
+            else:
+                kwargs = {'coordinates': coords, 'interpolation': interpolation,
+                          'r': 2, 'space_order': 4}
+                sf = SparseFunction
+
+            s = sf(name='s', grid=grid, npoint=npoint, **kwargs)
+            Operator(s.interpolate(u)).apply()
+            results.append(np.array(s.data))
+
+            s.data[:] = np.arange(1, npoint + 1)
+            Operator(s.inject(v, expr=s)).apply()
+            results.append(np.array(v.data))
+
+        assert np.array_equal(results[0], results[2])
+        assert np.array_equal(results[1], results[3])
+
     @pytest.mark.parametrize('factor,err', [
         (0, 'must be >= 1'),
         (-1, 'must be >= 1'),
         (2.5, 'Non-integer'),
         ((2, 2, 2), 'Expected 1 or 2 factors'),
+        (9, 'single point'),
+        (10, 'single point'),
+        ((2, 9), 'single point'),
     ])
     def test_invalid_factor(self, factor, err):
         grid = Grid(shape=(9, 9))
@@ -1376,6 +1476,84 @@ class TestMPI:
         Operator([Eq(f, x), Eq(g, f)]).apply()
 
         assert np.all(g.data == np.arange(0, 21, 2)[g.local_indices])
+
+    @pytest.mark.parallel(mode=[(4, 'basic'), (4, 'diag2'), (4, 'full')])
+    @pytest.mark.parametrize('shape,topology,factor', [
+        ((16, 24), (1, 4), (1, 10)),
+        ((24, 24), (4, 1), (10, 1)),
+        ((12, 16), (4, 1), (6, 1)),
+    ])
+    def test_empty_ranks(self, mode, shape, topology, factor):
+        """
+        The halo of a rank next to one owning no SubGrid points comes from the
+        next populated rank, diagonals included.
+        """
+        grid = Grid(shape=shape, topology=topology)
+        sub = SubGrid(grid, factor=factor)
+        t = sub.stepping_dim
+        x, y = sub.dimensions
+
+        assert any(len(i) == 0 for d in sub.distributor.decomposition for i in d)
+
+        u = TimeFunction(name='u', grid=sub, space_order=1)
+        glob = np.sin(np.arange(np.prod(sub.shape)).reshape(sub.shape))
+        u.data[0] = glob
+
+        Operator(Eq(u.forward, u[t, x + 1, y] + u[t, x - 1, y + 1]
+                    + 2*u[t, x, y - 1])).apply(time_M=0)
+
+        # The empty ranks have nothing to check, and `local_indices` would give
+        # them `slice(0, -1)`
+        if not sub.distributor.loc_empty:
+            padded = np.pad(glob, 1)
+            expected = padded[2:, 1:-1] + padded[:-2, 2:] + 2*padded[1:-1, :-2]
+            assert np.allclose(np.asarray(u.data[1]), expected[u.local_indices[1:]])
+
+    @pytest.mark.parallel(mode=[4])
+    def test_sparse_empty_ranks(self, mode):
+        """Sparse operations with ranks owning no SubGrid points."""
+        grid = Grid(shape=(24, 24), extent=(23., 23.), topology=(4, 1))
+        sub = SubGrid(grid, factor=(10, 1))
+        coords = np.random.default_rng(0).uniform(size=(20, 2))*np.array(sub.extent)
+        xx, yy = np.meshgrid(*[np.arange(n)*h for n, h in
+                               zip(sub.shape, sub.spacing, strict=True)],
+                             indexing='ij')
+
+        u = Function(name='u', grid=sub)
+        v = Function(name='v', grid=sub)
+        u.data[:] = xx + 10*yy
+        s = SparseFunction(name='s', grid=sub, npoint=len(coords), coordinates=coords)
+
+        # Linear interpolation is exact on a linear field
+        Operator(s.interpolate(u)).apply()
+        expected = coords[:, 0] + 10*coords[:, 1]
+        assert np.allclose(np.asarray(s.data), expected[s.local_indices], rtol=1e-5)
+
+        # The linear weights sum to one, so injection conserves the total
+        s.data[:] = 1.
+        Operator(s.inject(v, expr=s)).apply()
+        total = grid.distributor.comm.allreduce(float(np.sum(v.data)))
+        assert np.isclose(total, len(coords))
+
+    @pytest.mark.parallel(mode=[(2, 'basic'), (4, 'diag2')])
+    def test_high_order_mpi(self, mode):
+        """High-order stencils on a SubGrid match a serial plain Grid."""
+        sub = SubGrid(Grid(shape=(33, 33)), factor=2)
+        plain = Grid(shape=sub.shape, extent=sub.extent, comm=MPI.COMM_SELF)
+
+        glob = np.sin(np.arange(np.prod(sub.shape)).reshape(sub.shape)/7.)
+
+        vs = []
+        for grid in (sub, plain):
+            u = Function(name='u', grid=grid, space_order=4)
+            v = Function(name='v', grid=grid, space_order=4)
+            u.data[:] = glob
+
+            Operator(Eq(v, u.laplace + u.dx.dy)).apply()
+            vs.append(v)
+
+        v, expected = vs[0], np.asarray(vs[1].data)[vs[0].local_indices]
+        assert np.abs(np.asarray(v.data) - expected).max() <= 1e-6*np.abs(expected).max()
 
 
 class TestIncReduction:

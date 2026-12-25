@@ -567,6 +567,41 @@ class SubGridDistributor(Distributor):
         """The parent distributor of this SubGridDistributor."""
         return self._parent
 
+    @property
+    def neighborhood(self):
+        """
+        As in `Distributor.neighborhood`, but skipping the MPI ranks owning no
+        subsampled points: a rank between two populated ones may be empty, in
+        which case the halo must come from the next populated rank. The empty
+        ranks have no neighbours.
+        """
+        # A rank is empty along `d` if its coordinate is, irrespective of the others
+        populated = [[c for c, i in enumerate(dec) if len(i) > 0]
+                     for dec in self.decomposition]
+
+        ret = {}
+        for i in product([LEFT, CENTER, RIGHT], repeat=self.ndim):
+            neighbor = []
+            for c, s, p in zip(self.mycoords, i, populated, strict=True):
+                if s is LEFT:
+                    neighbor.append(max((j for j in p if j < c), default=None))
+                elif s is RIGHT:
+                    neighbor.append(min((j for j in p if j > c), default=None))
+                else:
+                    neighbor.append(c)
+
+            if self.loc_empty or None in neighbor:
+                ret[i] = MPI.PROC_NULL
+            else:
+                ret[i] = self.comm.Get_cart_rank(neighbor)
+
+        # The neighbours along `d` are the diagonal ones with CENTER elsewhere
+        for n, d in enumerate(self.dimensions):
+            ret[d] = {s: ret[tuple(s if m == n else CENTER for m in range(self.ndim))]
+                      for s in (LEFT, RIGHT)}
+
+        return ret
+
 
 class SubDistributor(DenseDistributor):
 
