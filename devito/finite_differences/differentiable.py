@@ -16,9 +16,9 @@ except ImportError:
     from sympy.core.basic import ordering_of_classes
 
 from devito.finite_differences.interpolation import (
-    interp_at, interp_mapper, post_x0_indices
+    index, interp_at, interp_mapper, position
 )
-from devito.finite_differences.tools import coeff_priority, make_shift_x0
+from devito.finite_differences.tools import coeff_priority, make_shift_x0, transpose
 from devito.logger import warning
 from devito.tools import (
     Pickable, Tag, as_tuple, extract_dtype, filter_ordered, flatten, frozendict,
@@ -549,14 +549,15 @@ def highest_priority(diff_op, candidates=None):
     # We want to get the object with highest priority
     # We also need to make sure that the object with the largest
     # set of dimensions is used when multiple ones with the same
-    # priority appear
+    # priority appear: of space and time, not, e.g., the stencil Dimension of the
+    # weights of a derivative by row, which says nothing of where the product is
     # `deep_priority`, not `_fd_priority`: an `Add` or `Mul` reports a generic
     # fallback, so operands would tie and `sorted` would pick on argument order
     # An object has no location along the Dimensions it is missing, so those
     # missing the fewest of the product's come first
-    dims = {d.root for a in args_diff for d in a.dimensions}
+    dims = {d.root for a in args_diff for d in a.dimensions if d.is_Space or d.is_Time}
     prio = lambda x: (-len(dims - {d.root for d in x.dimensions}), deep_priority(x),
-                      len(x.dimensions))
+                      sum(d.is_Space or d.is_Time for d in x.dimensions))
     prio_func = sorted(args_diff, key=prio, reverse=True)[0]
 
     # The highest priority must be a Function
@@ -793,12 +794,28 @@ class Mul(DifferentiableOp, sympy.Mul):
         node-centred quantity it is.
         """
         if isinstance(a, sympy.Derivative):
-            source = post_x0_indices(a, func)
-        elif isinstance(a, AbstractFunction) or not getattr(a, '_args_diff', ()):
-            source = a.indices_ref
-        else:
+            a = cls._x0_at(a, func)
+        elif not isinstance(a, AbstractFunction) and getattr(a, '_args_diff', ()):
             return any(cls._off_func(i, func) for i in a._args_diff)
+        source = {d: position(a, d) for d in a.dimensions}
         return bool(interp_mapper(source, func.indices_ref, a.dimensions))
+
+    @staticmethod
+    def _x0_at(deriv, func):
+        """
+        `deriv` with its values at `func`'s location along the Dimensions it
+        differentiates without an `x0` (see `position`).
+        """
+        x0 = {d: v for d, v in deriv.x0.items() if d in deriv.dims}
+        for d in deriv.dims:
+            if d not in func.indices_ref.getters or d in deriv.x0:
+                continue
+            # `x0` is an offset from where the argument is indexed, and a transpose
+            # writes at the mirror image of it
+            offset = position(deriv.expr, d) - index(deriv.expr, d)
+            target = func.indices_ref[d] - offset
+            x0[d] = 2*d - target if deriv.transpose == transpose else target
+        return deriv._rebuild(x0=x0)
 
     def _eval_at(self, func, interp_mode='direct', **kwargs):
         """
@@ -861,17 +878,11 @@ class Mul(DifferentiableOp, sympy.Mul):
         new_factors = list(other)
         for a in diff:
             if isinstance(a, sympy.Derivative):
-                source = post_x0_indices(a, func)
-                a = a._rebuild(x0={dim: func.indices_ref[dim] for dim in a.dims
-                                   if dim in func.indices_ref.getters})
-            else:
-                source = a.indices_ref
-            new_factors.append(interp_at(a, source, block_indices,
-                                         self.interp_order))
+                a = self._x0_at(a, func)
+            new_factors.append(interp_at(a, block_indices, self.interp_order))
 
         # Final I from block's location to func
-        return interp_at(self.func(*new_factors), block_indices,
-                         func.indices_ref, self.interp_order)
+        return interp_at(self.func(*new_factors), func.indices_ref, self.interp_order)
 
 
 class Pow(DifferentiableOp, sympy.Pow):

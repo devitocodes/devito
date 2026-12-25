@@ -13,10 +13,12 @@ from devito.types.dimension import Dimension
 from devito.types.utils import DimensionTuple
 from devito.warnings import warn
 
+from .curvilinear import physical_derivative, physical_grid
 from .differentiable import Add, Differentiable, Mul, diffify, interp_for_fd
 from .finite_difference import (
     cross_derivative, generic_derivative, indices_at, weights_along
 )
+from .interpolation import index, position
 from .rsfd import d45
 from .tools import direct, transpose
 
@@ -61,8 +63,11 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
     weights : tuple, Differentiable or dict of {Dimension: weights}, optional
         The finite-difference weights, per unit grid spacing, e.g. those of a
         boundary closure, or a Function of them along a stencil Dimension, which
-        may vary in space and then includes the spacing. A dict gives them per
-        Dimension; the other Dimensions use Taylor weights.
+        may vary in space and then includes the spacing, e.g. the weights of the
+        closure rows next to a boundary, row by row. A dict gives them per Dimension
+        the derivative is taken along, order 0 for an interpolation; the other
+        Dimensions, and the interpolations to `x0` or of the chain rule on a
+        CurvilinearGrid, use Taylor weights.
 
     Examples
     --------
@@ -331,10 +336,7 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
             # Only given a value
             _x0 = kwargs.get('x0')
             assert len(dims) == 1 or _x0 is None
-            if _x0 is not None and _x0 is not dims[0]:
-                x0 = frozendict({dims[0]: _x0})
-            else:
-                x0 = frozendict({})
+            x0 = frozendict({} if _x0 is None else {dims[0]: _x0})
 
         return x0
 
@@ -603,6 +605,10 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
                     # e.g f.dx(x0={x: x + h_x/2}).subs({x: ix})
                     psubs[sd] = d
                     nx0[sd] = nx0.pop(d)._subs(d, sd)
+        # `x0` is an offset from where the argument is indexed, which differs from
+        # where its values are for a derivative (see `position`)
+        nx0 = {d: v - position(self.expr, d) + index(self.expr, d)
+               for d, v in nx0.items()}
         # A transpose is that of the derivative at the mirror image of the points it
         # writes at, along the Dimensions it differentiates
         if self.transpose == transpose:
@@ -643,8 +649,10 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
         True if the Derivative must be evaluated at the location of `func`, e.g.
         with `func` and the argument staggered apart.
         """
-        # No staggering, don't waste time
-        if not self.expr.staggered and not func.staggered:
+        # No staggering, don't waste time, unless the argument's values are away from
+        # where it is indexed, e.g. those of a derivative (see `position`)
+        if not self.expr.staggered and not func.staggered and \
+                all(position(self.expr, d) == index(self.expr, d) for d in self.dims):
             return False
         # If an x0 already exists or evaluating at the same function (i.e u = u.dx)
         # do not overwrite it
@@ -683,7 +691,15 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
            derivative may place a Function between its grid points, in
            which case it must be interpolated.
         4. Apply deferred substitutions.
+
+        On a CurvilinearGrid, a derivative w.r.t. a physical coordinate is
+        instead computed with the chain rule (see
+        `devito.finite_differences.curvilinear`).
         """
+        grid = physical_grid(self)
+        if grid is not None:
+            return physical_derivative(self, expr, grid, **kwargs)
+
         # Standalone evaluation, e.g. `u.dx.evaluate`, has no Operator options,
         # so we use reasonable defaults
         expand = kwargs.get('expand', True)
@@ -711,6 +727,7 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
 
         if x0_interp and self.method == 'FD':
             expr = interp_for_fd(expr, x0_interp, **kwargs)
+        weights, fd_indices = self.weights, self.fd_indices
 
         # Step 2: Evaluate derivatives within expression
         with suppress(AttributeError):
@@ -735,19 +752,19 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
             assert self.method == 'FD'
             res = cross_derivative(expr, self.dims, self.fd_order, self.deriv_order,
                                    matvec=self.transpose, x0=x0_deriv, expand=expand,
-                                   side=self.side, weights=self.weights,
+                                   side=self.side, weights=weights,
                                    subdomain=subdomain, arithm_mode=arithm_mode,
-                                   spacing_map=spacing_map, fd_indices=self.fd_indices)
+                                   spacing_map=spacing_map, fd_indices=fd_indices)
         else:
             assert self.method == 'FD'
             res = generic_derivative(expr, self.dims[0], self.fd_order[0],
                                      self.deriv_order[0],
-                                     weights=weights_along(self.weights, self.dims[0]),
+                                     weights=weights_along(weights, self.dims[0]),
                                      side=self.side, matvec=self.transpose,
                                      x0=self.x0, expand=expand,
                                      subdomain=subdomain, arithm_mode=arithm_mode,
                                      spacing_map=spacing_map,
-                                     fd_indices=self.fd_indices.get(self.dims[0]))
+                                     fd_indices=fd_indices.get(self.dims[0]))
 
         # Step 4: Apply substitutions
         for e in self._ppsubs:

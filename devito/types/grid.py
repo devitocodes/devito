@@ -32,6 +32,7 @@ class CartesianDiscretization:
     """
 
     is_Grid = False
+    is_Curvilinear = False
     is_SubDomain = False
     is_MultiSubDomain = False
 
@@ -234,7 +235,7 @@ class Grid(CartesianDiscretization, ArgProvider):
             i.__subdomain_finalize_legacy__(self)
 
     def __repr__(self):
-        return 'Grid' + \
+        return type(self).__name__ + \
             f'[extent={self.extent}, shape={self.shape}, dimensions={self.dimensions}]'
 
     @cached_property
@@ -317,6 +318,58 @@ class Grid(CartesianDiscretization, ArgProvider):
     def volume_cell(self):
         """Volume of a single cell e.g  h_x*h_y*h_z in 3D."""
         return sympy.prod(d.spacing for d in self.dimensions).subs(self.spacing_map)
+
+    def jacobian_at(self, location):
+        """
+        Return the Jacobian of the map from computational to physical
+        coordinates.
+
+        On a Grid, the coordinates are physical, so it is 1 (see
+        CurvilinearGrid).
+        """
+        return sympy.S.One
+
+    def inverse_jacobian_at(self, location):
+        """Return the inverse Jacobian. On a Grid, it is 1."""
+        return sympy.S.One
+
+    @cached_property
+    def min_spacing(self):
+        """The smallest distance between neighboring nodes."""
+        return np.min(self.spacing)
+
+    @property
+    def cell_spacing(self):
+        """
+        The smallest distance between neighboring nodes at each node of this rank,
+        the same at all of them on a Grid.
+        """
+        return self.min_spacing
+
+    @property
+    def metric_norms(self):
+        """
+        The norm of the gradient of each computational coordinate, `|grad xi_j|`.
+
+        A wave of speed `c` crosses the computational coordinate `xi_j` at most at
+        the speed `c*|grad xi_j|`. On a Grid, the coordinates are physical, so the
+        norms are 1 (see CurvilinearGrid).
+        """
+        return (sympy.S.One,)*self.dim
+
+    def to_computational(self, points):
+        """
+        Return the computational coordinates of physical points, the points
+        themselves.
+        """
+        return np.asarray(points)
+
+    def to_physical(self, points):
+        """
+        Return the physical coordinates of computational points, the points
+        themselves.
+        """
+        return np.asarray(points)
 
     @cached_property
     def spacing(self):
@@ -613,6 +666,51 @@ class SubGrid(Grid):
 
     def __repr__(self):
         return f"SubGrid[shape={self.shape}, factor={tuple(self._factors)}]"
+
+
+class MappedGrid(Grid):
+
+    """
+    A Cartesian Grid split over the ranks of another Grid, the parent.
+
+    An Operator over the parent can then read a Function on it (see `resample`).
+
+    Parameters
+    ----------
+    parent : Grid
+        The Grid whose ranks hold the points.
+    grid : Grid
+        The Cartesian Grid whose points it holds.
+    name : str, optional
+        The suffix added to the names of the parent Dimensions to name its own.
+        Defaults to `'m'`, giving `xm`, `ym`.
+    """
+
+    def __init__(self, parent, grid, name='m'):
+        dimensions = tuple(
+            SpaceDimension(name=f'{d.name}{name}',
+                           spacing=Spacing(name=f'h_{d.name}{name}', dtype=grid.dtype,
+                                           is_const=True))
+            for d in parent.dimensions
+        )
+
+        self._parent = parent
+        super().__init__(shape=grid.shape, extent=grid.extent, origin=grid.origin,
+                         dimensions=dimensions, dtype=grid.dtype,
+                         time_dimension=parent.time_dim,
+                         comm=parent.distributor.comm,
+                         topology=tuple(parent.distributor.topology))
+
+        # Step over the same buffer indices as the parent, as a SubGrid does
+        self._stepping_dim = parent.stepping_dim
+
+    @property
+    def parent(self):
+        """The Grid whose ranks hold the points."""
+        return self._parent
+
+    def __repr__(self):
+        return f"MappedGrid[shape={self.shape}, parent={self._parent}]"
 
 
 class AbstractSubDomain(CartesianDiscretization):

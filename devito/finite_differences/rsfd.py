@@ -103,7 +103,10 @@ def check_staggering(func):
     @wraps(func)
     def wrapper(expr, dim, x0=None, expand=True, matvec=direct):
         grid = expr.grid
-        x0 = {k: v for k, v in x0.items() if k.is_Space}
+        # Take a Dimension derived from a grid Dimension, e.g. `xi`, as the grid
+        # Dimension itself, e.g. `x`
+        dim = dim.root
+        x0 = {k.root: v for k, v in x0.items() if k.root.is_Space}
         cond = x0 == {} or x0 == all_staggered(grid) or x0 == grid_node(grid)
         if cond:
             return func(expr, dim, x0=x0, expand=expand, matvec=matvec)

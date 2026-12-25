@@ -5,6 +5,7 @@ from itertools import product
 
 import sympy
 
+from devito.finite_differences.curvilinear import physical_grid
 from devito.symbolics import reuse_if_untouched
 from devito.tools import as_mapper, flatten, split, timed_pass
 
@@ -165,9 +166,7 @@ def _(expr, mapper, nn_derivs=None):
     # Is the potential coefficient really a coefficient?
     csymbols = set().union(*[i.free_symbols for i in hope_coeffs])
     cdims = [i._defines for i in csymbols if i.is_Dimension]
-    # A derivative also moves its argument along the Dimensions of its `x0`, e.g.
-    # interpolating it there
-    ddims = [set(i.dims) | set(i.x0) for i in derivs]
+    ddims = [_moved_dimensions(i) for i in derivs]
     if any(i & j for i, j in product(cdims, ddims)):
         return expr
 
@@ -183,6 +182,19 @@ def _(expr, mapper, nn_derivs=None):
         expr = with_deriv.func(*(derivs + others))
 
     return expr
+
+
+def _moved_dimensions(deriv):
+    """
+    The Dimensions along which `deriv` moves its argument: those it differentiates,
+    those of its `x0`, e.g. interpolating it there, and those they stand for, e.g.
+    `x` for `xi`. By the chain rule on a CurvilinearGrid, that is all of them.
+    """
+    dims = {*deriv.dims, *deriv.x0}
+    grid = physical_grid(deriv)
+    if grid is not None:
+        dims.update(grid.dimensions, grid.computational_dimensions)
+    return set().union(*[d._defines for d in dims])
 
 
 # subpass: collect_derivatives

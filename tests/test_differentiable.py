@@ -5,7 +5,8 @@ import pytest
 import sympy
 
 from devito import (
-    NODE, Differentiable, Eq, Function, Grid, Operator, TimeDimension, clear_cache
+    NODE, Differentiable, Dimension, Eq, Function, Grid, Operator, TimeDimension,
+    clear_cache
 )
 from devito.finite_differences.differentiable import (
     Add, EvalDerivative, Mul, Pow, SafeInv, deep_priority, diffify, highest_priority,
@@ -275,6 +276,21 @@ class TestMulEvalAt:
                 prod, candidates=[with_node, staggered]
             ) is node
             assert prod.indices_ref == node.indices_ref
+
+    def test_priority_space_dimensions(self):
+        """
+        A Function of a stencil Dimension, e.g. the weights of a derivative by row,
+        does not decide where a product is, however many Dimensions it has.
+        """
+        grid = Grid((10, 10))
+        y = grid.dimensions[-1]
+        stencil = Dimension(name='stencil')
+        weights = Function(name='weights', grid=grid, dimensions=(stencil, y),
+                           shape=(3, 10))
+        f = Function(name='f', grid=grid)
+        for prod in (weights*f, f*weights):
+            assert highest_priority(prod) is f
+            assert prod.indices_ref == f.indices_ref
 
     @pytest.mark.parametrize('interp_mode', ['direct', 'symmetric'])
     @pytest.mark.parametrize('targets', [

@@ -1265,6 +1265,108 @@ class TestWeights:
             assert span is weights
 
 
+class TestRowWeights:
+
+    """The weights of a derivative may vary by row, given as a Function of them."""
+
+    n = 24
+    offsets = (-1.5, -0.5, 0.5, 1.5)
+
+    def stencils(self, grid):
+        """
+        Return the weights, varying by row, of the derivatives from the nodes to the
+        midpoints and back and of the interpolation from the midpoints to the nodes,
+        and the matrix of each, by source, target and order, along the first
+        Dimension of `grid`.
+        """
+        x = grid.dimensions[0]
+        rng = np.random.default_rng(0)
+        weights, matrices = {}, {}
+        for source, target, order in ((0, 1, 1), (1, 0, 1), (1, 0, 0)):
+            k = Dimension(name=f'k{source}{target}{order}')
+            w = Function(name=f'w{source}{target}{order}', grid=grid,
+                         dimensions=(x, k), shape=(self.n, len(self.offsets)),
+                         space_order=4, dtype=np.float64)
+            w.data[:] = rng.uniform(-1, 1, w.shape)
+            weights[(source, target, order)] = w
+
+            # Row `i` is at `x_i + target/2`, and reads the point `j` of the source
+            matrix = np.zeros((self.n, self.n))
+            for i in range(self.n):
+                for c, o in enumerate(self.offsets):
+                    j = int(i + (target - source)/2 + o)
+                    if 0 <= j < self.n:
+                        matrix[i, j] = w.data[i, c]
+            matrices[(source, target, order)] = matrix
+        return weights, matrices
+
+    def field(self, name, grid, staggered, seed=None):
+        """A Function, random away from the boundaries if `seed` is given."""
+        f = Function(name=name, grid=grid, space_order=4, dtype=np.float64,
+                     staggered=grid.dimensions[0] if staggered else None)
+        if seed is not None:
+            rng = np.random.default_rng(seed)
+            f.data[6:-6] = rng.uniform(-1, 1, f.data[6:-6].shape)
+        return f
+
+    @pytest.mark.parametrize('source, target', [(0, 1), (1, 0)])
+    def test_row_weights(self, source, target):
+        """A derivative takes the weights of its rows, and its `.T` their transpose."""
+        grid = Grid(shape=(self.n,), extent=(self.n - 1.,), dtype=np.float64)
+        x, = grid.dimensions
+        weights, matrices = self.stencils(grid)
+        u, v = self.field('u', grid, source, 1), self.field('v', grid, target, 2)
+        out, back = self.field('out', grid, target), self.field('back', grid, source)
+        stencil = {'fd_indices': {x: self.offsets},
+                   'weights': {x: weights[(source, target, 1)]}}
+        # At the points of `out`, and the transpose at their mirror image about `x`
+        x0 = {x: x + target*x.spacing/2}
+        x0_transpose = {x: x - source*x.spacing/2}
+
+        Operator([Eq(out, u.dx(x0=x0, **stencil)),
+                  Eq(back, v.dx(x0=x0_transpose, **stencil).T)])()
+
+        assert np.allclose(out.data, matrices[(source, target, 1)] @ u.data,
+                           rtol=0, atol=1e-14)
+        assert np.isclose(np.dot(out.data, v.data), np.dot(u.data, back.data),
+                          rtol=1e-14, atol=0)
+
+    def test_row_weights_nested(self):
+        """The derivative of a derivative composes the weights of their rows."""
+        grid = Grid(shape=(self.n,), extent=(self.n - 1.,), dtype=np.float64)
+        x, = grid.dimensions
+        weights, matrices = self.stencils(grid)
+        u, out = self.field('u', grid, False, 1), self.field('out', grid, False)
+
+        # The outer derivative reads the inner one at the midpoints
+        inner = u.dx(x0=x + x.spacing/2, fd_indices={x: self.offsets},
+                     weights={x: weights[(0, 1, 1)]})
+        outer = inner.dx(fd_indices={x: self.offsets}, weights={x: weights[(1, 0, 1)]})
+        Operator(Eq(out, outer))()
+
+        expected = matrices[(1, 0, 1)] @ matrices[(0, 1, 1)] @ u.data
+        assert np.allclose(out.data, expected, rtol=0, atol=1e-13)
+
+    def test_row_weights_interpolation(self):
+        """An interpolation, of order 0, takes the weights of its rows too."""
+        grid = Grid(shape=(self.n,), extent=(self.n - 1.,), dtype=np.float64)
+        x, = grid.dimensions
+        weights, matrices = self.stencils(grid)
+        u, out = self.field('u', grid, False, 1), self.field('out', grid, False)
+
+        inner = u.dx(x0=x + x.spacing/2, fd_indices={x: self.offsets},
+                     weights={x: weights[(0, 1, 1)]})
+        # To the nodes: `x0` is an offset from where `inner` is indexed, at `x`,
+        # whereas its values are at `x + h_x/2`
+        interpolated = inner.diff((x, 0), x0={x: x - x.spacing/2},
+                                  fd_indices={x: self.offsets},
+                                  weights={x: weights[(1, 0, 0)]})
+        Operator(Eq(out, interpolated))()
+
+        expected = matrices[(1, 0, 0)] @ matrices[(0, 1, 1)] @ u.data
+        assert np.allclose(out.data, expected, rtol=0, atol=1e-13)
+
+
 class TestTwoStageEvaluation:
 
     def test_exceptions(self):

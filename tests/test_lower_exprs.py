@@ -1,7 +1,10 @@
 import numpy as np
 import pytest
 
-from devito import DefaultDimension, Eq, Function, Grid, Operator, TimeFunction, solve
+from devito import (
+    CurvilinearGrid, DefaultDimension, Eq, Function, Grid, Operator, TerrainFollowing,
+    TimeFunction, solve
+)
 from devito.finite_differences import Derivative
 from devito.finite_differences.differentiable import diff2sympy
 from devito.ir.equations import LoweredEq
@@ -71,6 +74,23 @@ class TestCollectDerivatives:
         f = Function(name='f', grid=grid, dimensions=(y,), shape=(10,), space_order=4)
 
         derivative = u.diff(x, x0={y: y})
+        eq = Eq(u.forward, f*derivative + f*derivative.subs(u, u.forward))
+        leq = collect_derivatives([eq])[0]
+
+        assert all(d.expr.function is u.function for d in leq.find(Derivative))
+
+    def test_no_aggregation_along_computational(self):
+        """
+        A coefficient that varies along `x` stays outside a derivative along `xi`,
+        which differentiates along the same points.
+        """
+        grid = CurvilinearGrid(shape=(10, 10), extent=(9., 9.),
+                               mapping=TerrainFollowing(np.zeros(10)))
+        xi = grid.computational_dimensions[0]
+        u = TimeFunction(name="u", grid=grid, space_order=4)
+        f = Function(name='f', grid=grid, space_order=4)
+
+        derivative = u.diff(xi)
         eq = Eq(u.forward, f*derivative + f*derivative.subs(u, u.forward))
         leq = collect_derivatives([eq])[0]
 
