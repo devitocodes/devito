@@ -15,6 +15,7 @@ from devito import (  # noqa
     norm, sin, solve, sqrt, switchconfig, transpose
 )
 from devito.exceptions import InvalidArgument, InvalidOperator
+from devito.finite_differences.differentiable import IndexDerivative
 from devito.ir import (
     Conditional, DummyEq, Expression, FindNodes, FindSymbols, Iteration,
     ParallelIteration, retrieve_iteration_tree
@@ -98,6 +99,10 @@ def test_pow_to_mul(expr, expected):
     ('foo(4*fa[x] + 4*fb[x])', 'foo(4*(fa[x] + fb[x]))'),
     ('floor(0.1*a + 0.1*fa[x])', 'floor(0.1*(a + fa[x]))'),
     ('floor(0.1*(a + fa[x]))', 'floor(0.1*(a + fa[x]))'),
+    ('a*fa[x] - a*fb[x]', 'a*(fa[x] - fb[x])'),
+    ('0.1*a*fa[x] - 0.1*a*fb[x] + 0.2*a*fa[x + 1]',
+     'a*(0.1*(fa[x] - fb[x]) + 0.2*fa[x + 1])'),
+    ('a*fa[x] + fb[x]', 'a*fa[x] + fb[x]'),
 ])
 def test_factorize(expr, expected):
     grid = Grid((4, 5))
@@ -110,6 +115,35 @@ def test_factorize(expr, expected):
     foo = lambda *args: DefFunction('foo', tuple(args))  # noqa
 
     assert str(collect_nested(eval(expr))) == expected
+
+
+def test_factorize_constant_out_of_index_derivative():
+    """A Constant in the summand of an unexpanded derivative is pulled out of it."""
+    grid = Grid((21, 21))
+    u = TimeFunction(name='u', grid=grid, space_order=8)
+    b = Constant(name='b')
+
+    outer = max((b*u.dx).dx._evaluate(expand=False).find(IndexDerivative),
+                key=lambda i: i.depth)
+    assert b in outer.expr.args
+
+    factorized = collect_nested(outer)
+    assert factorized.is_Mul and b in factorized.args
+    assert not any(b in i.expr.free_symbols for i in factorized.find(IndexDerivative))
+
+
+@pytest.mark.parametrize('expand', [True, False])
+def test_factorize_constant_out_of_derivative(expand):
+    """A Constant inside a derivative of a temporary is multiplied once a point."""
+    grid = Grid((21, 21))
+    u = TimeFunction(name='u', grid=grid, space_order=8)
+    b = Constant(name='b')
+
+    op = Operator(Eq(u.forward, (b*u.dx).dx), opt=('advanced', {'expand': expand}))
+
+    exprs = [i.expr for i in FindNodes(Expression).visit(op)]
+    assert sum(str(e.rhs).count('b') for e in exprs) == 1
+    assert not any(e.is_Increment and 'b' in str(e.rhs) for e in exprs)
 
 
 @pytest.mark.parametrize('expr,expected,estimate', [
@@ -829,7 +863,11 @@ class TestAliases:
         arrays = [i for i in FindSymbols().visit(bns['x0_blk0']) if i.is_Array]
         assert len(arrays) == 2
         assert len(FindNodes(VExpanded).visit(pbs['x0_blk0'])) == 2
-        check_array(arrays[0], ((1, 0), (1, 1), (0, 0)), (xs+1, ys+2, zs), rotate)
+        if rotate:
+            check_array(arrays[0], ((1, 0), (1, 1), (0, 0)), (xs+1, ys+2, zs), rotate)
+        else:
+            # Computed only where it is read, at `y-1` and `y`
+            check_array(arrays[0], ((1, 0), (1, 0), (0, 0)), (xs+1, ys+1, zs))
         check_array(arrays[1], ((1, 0), (1, 1), (0, 0)), (xs+1, ys+2, zs), rotate)
 
         # Check numerical output
@@ -1118,7 +1156,7 @@ class TestAliases:
 
         # Also check against expected operation count to make sure
         # all redundancies have been detected correctly
-        assert sum(i.ops for i in summary1.values()) == 74
+        assert sum(i.ops for i in summary1.values()) == 65
 
     @pytest.mark.parametrize('rotate', [False, True])
     def test_from_different_nests(self, rotate):
@@ -1371,7 +1409,7 @@ class TestAliases:
         arrays = get_arrays(op)
         assert len(arrays) == 1
         check_array(arrays[0], ((1, 0), (1, 0), (0, 0)), (xs+1, ys+1, zs))
-        assert op._profiler._sections['section1'].sops == 15
+        assert op._profiler._sections['section1'].sops == 12
 
     def test_catch_duplicate_from_different_clusters(self):
         """
@@ -1435,7 +1473,7 @@ class TestAliases:
 
         op = Operator(eq)
         assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 2
-        assert op._profiler._sections['section0'].sops == 67
+        assert op._profiler._sections['section0'].sops == 59
 
     def test_hoisting_iso_ot4_akin(self):
         """
@@ -1453,7 +1491,7 @@ class TestAliases:
 
         op = Operator(eq, opt=('advanced', {'openmp': False}))
         assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 0
-        assert op._profiler._sections['section0'].sops == 34
+        assert op._profiler._sections['section0'].sops == 33
 
         # The Eq implements an OT4 iso-acoustic stencil
         pde = m * u.dt2 - u.laplace - s**2/12 * u.biharmonic(1/m)
@@ -1461,12 +1499,12 @@ class TestAliases:
 
         op0 = Operator(eq, opt=('advanced', {'openmp': False}))
         assert len([i for i in FindSymbols().visit(op0) if i.is_Array]) == 2
-        assert op0._profiler._sections['section1'].sops == 62
+        assert op0._profiler._sections['section1'].sops == 61
 
         op1 = Operator(eq, opt=('advanced', {'openmp': False}),
                        subs={i: 0.5 for i in grid.spacing_symbols})
         assert len([i for i in FindSymbols().visit(op1) if i.is_Array]) == 2
-        assert op1._profiler._sections['section1'].sops == 44
+        assert op1._profiler._sections['section1'].sops == 43
 
     def test_hoisting_scalar_divs(self):
         """
@@ -1486,7 +1524,7 @@ class TestAliases:
 
         for op in [op0, op1]:
             assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 0
-            assert op._profiler._sections['section0'].sops == 26
+            assert op._profiler._sections['section0'].sops == 25
             exprs = FindNodes(Expression).visit(op)
             assert len(exprs) == 5
             assert all(e.is_scalar for e in exprs[:-1])
@@ -2074,11 +2112,11 @@ class TestAliases:
         ('f.dx.dx + g.dx.dx',
          (1, 2, (0, 1)), (46, 61, 16)),
         ('v.dx.dx + p.dx.dx',
-         (2, 2, (0, 2)), (61, 61, 25)),
+         (2, 2, (0, 2)), (61, 61, 24)),
         ('(v.dx + v.dy).dx - (v.dx + v.dy).dy + 2*f.dx.dx + f*f.dy.dy + f.dx.dx(x0=1)',
          (3, 3, (0, 3)), (218, 202, 66)),
         ('(g*(1 + f)*v.dx).dx + (2*g*f*v.dx).dx',
-         (1, 1, (0, 1)), (52, 66, 20)),
+         (1, 1, (0, 1)), (52, 66, 19)),
         ('g*(f.dx.dx + g.dx.dx)',
          (1, 2, (0, 1)), (47, 62, 17)),
     ])
@@ -2278,6 +2316,40 @@ class TestAliases:
         op1.apply(time_M=2, u=u1)
         assert np.isclose(norm(u), norm(u1), rtol=1e-10)
 
+    def test_computed_where_read(self):
+        """
+        The temporaries of a cross derivative are computed only along the Dimension
+        each is read along, not over the halo of the other.
+        """
+        grid = Grid(shape=(16, 16))
+
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        u1 = TimeFunction(name='u1', grid=grid, space_order=4)
+        c = Function(name='c', grid=grid, space_order=4)
+        c.data_with_halo[:] = \
+            np.linspace(1, 2, c.data_with_halo.size).reshape(c.shape_with_halo)
+        for f in (u, u1):
+            f.data_with_halo[:] = \
+                np.linspace(-1, 1, f.data_with_halo.size).reshape(f.shape_with_halo)
+
+        op0 = Operator(Eq(u.forward, (c*u.dx).dy + (c*u.dy).dx), opt='noop')
+        op1 = Operator(Eq(u1.forward, (c*u1.dx).dy + (c*u1.dy).dx),
+                       opt=('advanced', {'openmp': False}))
+
+        # `c*u.dy`, read along `x`, over the halo along `x` only, and `c*u.dx`, read
+        # along `y`, a single row over the halo along `y`
+        xs, ys = get_params(op1, 'x0_blk0_size', 'y_size')
+        arrays = [i for i in FindSymbols().visit(op1) if i.is_Array]
+        assert len(arrays) == 2
+        block, = [i for i in arrays if len(i.dimensions) == 2]
+        row, = [i for i in arrays if len(i.dimensions) == 1]
+        check_array(block, ((2, 2), (0, 0)), (xs+4, ys))
+        check_array(row, ((2, 2),), (ys+4,))
+
+        op0.apply(time_M=1)
+        op1.apply(time_M=1)
+        assert np.isclose(norm(u), norm(u1), rtol=1e-5)
+
     def test_maxpar_option_v3(self):
         """
         Another test for the compiler option `cire-maxpar='basic'`.
@@ -2292,12 +2364,14 @@ class TestAliases:
         op = Operator(eq, opt=('advanced', {'cire-maxpar': 'basic'}))
 
         # Check code generation
-        xs, ys = get_params(op, 'x_size', 'y_size')
+        xs, ys = get_params(op, 'x0_blk0_size', 'y_size')
         arrays = [i for i in FindSymbols().visit(op) if i.is_Array]
         assert len(arrays) == 2
-        check_array(arrays[0], ((2, 2), (2, 2)), (xs+4, ys+4))
-        check_array(arrays[1], ((2, 2), (2, 2)), (xs+4, ys+4))
-        assert_structure(op, ['t,x,y', 't,x,y'], 't,x,y,x,y')
+        # Each computed only along the Dimension it is read along
+        check_array(arrays[0], ((2, 2), (0, 0)), (xs+4, ys))
+        check_array(arrays[1], ((0, 0), (2, 2)), (xs, ys+4))
+        prefix = ['t'] if 'openmp' in configuration['language'] else []
+        assert_structure(op, prefix + ['t,x0_blk0,x,y']*3, 't,x0_blk0,x,y,x,y,x,y')
 
     @pytest.mark.parametrize('rotate', [False, True])
     def test_blocking_options(self, rotate):
@@ -2660,7 +2734,7 @@ class TestAliases:
         op = Operator(eq)
 
         assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 1
-        assert op._profiler._sections['section0'].sops == 16
+        assert op._profiler._sections['section0'].sops == 15
 
     def test_issue_2163(self):
         grid = Grid((3, 3))
@@ -2670,7 +2744,7 @@ class TestAliases:
         u = TimeFunction(name="u", grid=grid)
         op = Operator(Eq(u.forward, u.dy.dy.subs(mapper),
                          subdomain=grid.interior))
-        assert_structure(op, ['t,x,y'], 'txy')
+        assert_structure(op, ['t,x0_blk0,x,y'], 't,x0_blk0,x,y')
 
     def test_dtype_aliases(self):
         a = np.arange(64).reshape((8, 8))
@@ -2720,10 +2794,11 @@ class TestAliases:
 
         _ = op.cfunction
 
+        # `a.dy`, read along `z` only, computed apart along it
         assert_structure(
             op,
-            ['t,x0_blk0,y0_blk0,x,y,z', 't,x0_blk0,y0_blk0,x,y,z'],
-            'tx0_blk0y0_blk0xyzyz'
+            ['t,x0_blk0,y0_blk0,x,y,z']*3,
+            'tx0_blk0y0_blk0xyzyzz'
         )
 
     def test_split_cond(self):
@@ -3000,6 +3075,38 @@ class TestAliases:
             # 3 casts in memalign, 3 in memset
             assert str(op).count(cast) == 6
 
+    def test_nested_alias_over_extended_region(self):
+        """
+        An alias nested in one hoisted over a larger region is computed over it.
+        """
+        grid = Grid(shape=(21, 21))
+        x, y = grid.dimensions
+
+        lam = Function(name='lam', grid=grid, space_order=4)
+        mu = Function(name='mu', grid=grid, space_order=4, avg_mode='safe_harmonic')
+        n = Function(name='n', grid=grid, space_order=4)
+        e = Function(name='e', grid=grid, space_order=4, staggered=(x, y))
+        f = TimeFunction(name='f', grid=grid, space_order=4, staggered=(x, y))
+        for i, func in enumerate((lam, mu, n, e)):
+            func.data[:] = np.random.default_rng(i).uniform(1, 2, grid.shape)
+
+        # The same invariant at the points of `f`, where `mu` is averaged by
+        # nested aliases, and at the nodes over the reach of the interpolation
+        coeff = sqrt(lam + mu)
+        nodal = (coeff*n).diff((x, 0), x0={x: x + x.spacing/2}, fd_order=4).diff(
+            (y, 0), x0={y: y + y.spacing/2}, fd_order=4)
+        eq = Eq(f.forward, coeff*e + nodal)
+
+        op0 = Operator(eq, opt='noop')
+        op1 = Operator(eq)
+        assert not any(any(op1._dspace[d].offsets) for d in grid.dimensions)
+
+        op0.apply(time_M=0)
+        f0 = np.array(f.data)
+        f.data[:] = 0
+        op1.apply(time_M=0)
+        assert np.allclose(f.data, f0, rtol=1e-5)
+
 
 class TestIsoAcoustic:
 
@@ -3046,10 +3153,10 @@ class TestIsoAcoustic:
         assert summary0[('section1', None)].ops == 8
         assert np.isclose(summary0[('section0', None)].oi, 3.136, atol=0.001)
 
-        assert summary1[('section0', None)].ops == 31
+        assert summary1[('section0', None)].ops == 30
         assert summary1[('section1', None)].ops == 8
         assert summary1[('section2', None)].ops == 4
-        assert np.isclose(summary1[('section0', None)].oi, 1.767, atol=0.001)
+        assert np.isclose(summary1[('section0', None)].oi, 1.711, atol=0.001)
 
         assert np.allclose(u0.data, u1.data, atol=10e-5)
         assert np.allclose(rec0.data, rec1.data, atol=10e-5)
@@ -3109,8 +3216,8 @@ class TestTTI:
         assert np.allclose(self.tti_noopt[1].data, rec.data, atol=10e-1)
 
         # Check expected opcount/oi
-        assert summary[('section1', None)].ops == 92
-        assert np.isclose(summary[('section1', None)].oi, 1.99, atol=0.001)
+        assert summary[('section1', None)].ops == 90
+        assert np.isclose(summary[('section1', None)].oi, 1.949, atol=0.001)
 
         # With optimizations enabled, there should be exactly four BlockDimensions
         op = wavesolver.op_fwd()
@@ -3158,7 +3265,7 @@ class TestTTI:
 
     @switchconfig(profiling='advanced')
     @pytest.mark.parametrize('space_order,expected', [
-        (8, 154), (16, 272)
+        (8, 152), (16, 270)
     ])
     def test_opcounts(self, space_order, expected):
         op = self.tti_operator(opt='advanced', space_order=space_order)
@@ -3167,7 +3274,7 @@ class TestTTI:
 
     @switchconfig(profiling='advanced')
     @pytest.mark.parametrize('space_order,exp_ops,exp_arrays', [
-        (4, 122, 6), (8, 225, 7)
+        (4, 120, 6), (8, 223, 7)
     ])
     def test_opcounts_adjoint(self, space_order, exp_ops, exp_arrays):
         wavesolver = self.tti_operator(space_order=space_order,
@@ -3225,7 +3332,8 @@ class TestTTIv2:
         _, pbs = assert_blocking(op, {'x0_blk0'})
         arrays = FindNodes(VExpanded).visit(pbs['x0_blk0'])
         assert len(arrays) == 4
-        assert all(len(i.pointee.shape) == 2 for i in arrays)  # Expected 2D arrays
+        # Two read along `y` and `z`, two along `z` only
+        assert sorted(len(i.pointee.shape) for i in arrays) == [1, 1, 2, 2]
         sections = list(op._profiler._sections.values())
         assert len(sections) == 2
         assert sections[0].sops == 4

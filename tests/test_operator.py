@@ -36,6 +36,7 @@ from devito.ir.iet import (
 )
 from devito.ir.support import Any, Backward, Forward, WaitLock
 from devito.passes.clusters import fuse
+from devito.passes.clusters.aliases import _waits
 from devito.passes.iet.languages.C import CDataManager
 from devito.symbolics import ListInitializer, indexify, retrieve_indexed
 from devito.tools import as_fp64_decimal, flatten, powerset, timed_region
@@ -1745,12 +1746,12 @@ class TestLoopScheduling:
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z+2])',
           'Eq(tu[t,x,y,0], tu[t,x,y,0] + 1.)'),
-         '+++++++', ['txyz', 'txyz', 'txy'], 'txyzxyz'),
+         '+++++', ['txyz', 'txyz', 'txy'], 'txyzz'),
         # 7) WAR 1->2, 2->3
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z+2])',
           'Eq(tw[t,x,y,z], tv[t,x,y,z-1] + 1.)'),
-         '++++++++++', ['txyz', 'txyz', 'txyz'], 'txyzxyzxyz'),
+         '++++++', ['txyz', 'txyz', 'txyz'], 'txyzzz'),
         # 8) WAR 1->2; WAW 1->3
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x+2,y,z])',
@@ -1760,7 +1761,7 @@ class TestLoopScheduling:
         (('Eq(tu[t,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z-2])',
           'Eq(tw[t,x,y,z], tv[t,x,y+1,z] + 1.)'),
-         '++++++++++', ['txyz', 'txyz', 'txyz'], 'txyzxyzxyz'),
+         '+++++++', ['txyz', 'txyz', 'txyz'], 'txyzzyz'),
         # 10) WAR 1->2; WAW 1->3
         (('Eq(tu[t-1,x,y,z], tu[t,x,y,z] + tv[t,x,y,z])',
           'Eq(tv[t,x,y,z], tu[t,x,y,z+2])',
@@ -2268,9 +2269,12 @@ class TestLoopScheduling:
         eqs = (Eq(f0, p), independent, dependent)
         op = Operator([eqs[i] for i in order])
 
+        # On a 2D Grid, the nests may also be blocked along x
         first, second = retrieve_iteration_tree(op)
-        assert first.dimensions == [grid.time_dim, *grid.dimensions]
-        assert second.dimensions == list(grid.dimensions)
+        assert list(dict.fromkeys(d.root for d in first.dimensions)) == \
+            [grid.time_dim, *grid.dimensions]
+        assert list(dict.fromkeys(d.root for d in second.dimensions)) == \
+            list(grid.dimensions)
         assert {e.write for e in FindNodes(Expression).visit(first.inner)} == \
             {f0, independent.lhs}
         assert [e.write for e in FindNodes(Expression).visit(second.inner)] == \
@@ -2374,6 +2378,23 @@ class TestLoopScheduling:
 
         readers = [c for c in clusters if f in c.scope.reads]
         assert readers[0].syncs == c1.syncs
+
+    def test_wait_inherited_by_temporaries(self):
+        """
+        A temporary that CIRE extracts from a Cluster waiting on a Function, e.g.
+        for its prefetch to complete, is computed after the same wait.
+        """
+        grid = Grid(shape=(4, 4))
+        x, y = grid.dimensions
+
+        f, g, t = [Function(name=i, grid=grid) for i in 'fgt']
+        lock = Lock(name='lock', dimensions=CustomDimension(name='ld', symbolic_size=1))
+
+        exprs = [LoweredEq(i) for i in lower_exprs([Eq(t, f), Eq(g, t)])]
+        producer, consumer = [Cluster(i, i.ispace) for i in exprs]
+        consumer = consumer.rebuild(syncs={y: (WaitLock(lock[0], f),)})
+
+        assert _waits(producer, [consumer]) == consumer.syncs
 
     def test_wait_leaves_scope_untouched(self):
         """

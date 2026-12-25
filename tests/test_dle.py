@@ -1,3 +1,4 @@
+import sys
 from functools import reduce
 from operator import mul
 
@@ -377,6 +378,40 @@ class TestBlockingParTile:
             assert iters[1].step == par_tile[0]
 
 
+def test_cache_blocking_2d_stencil():
+    """
+    A 2D stencil is blocked along `x`, by default wider than a 3D one, and a
+    pointwise update is not.
+    """
+    grid = Grid(shape=(80, 80))
+    u = TimeFunction(name='u', grid=grid, space_order=4)
+
+    op = Operator(Eq(u.forward, u.dx.dx + u.dy.dy))
+    assert_blocking(op, {'x0_blk0'})
+    assert op.arguments(time_M=1)['x0_blk0_size'] == 32
+
+    assert_blocking(Operator(Eq(u.forward, u + 1)), {})
+
+
+@pytest.mark.parametrize('platform,compiler,interleaved', [
+    pytest.param('m1', 'clang', True,
+                 marks=pytest.mark.skipif(sys.platform != 'darwin',
+                                          reason="Apple's clang is only on macOS")),
+    ('cpu64', 'gcc', False)
+])
+def test_simd_interleave(platform, compiler, interleaved):
+    """On Apple silicon, clang interleaves the vectorized loops."""
+    with switchconfig(platform=platform, compiler=compiler, language='openmp'):
+        grid = Grid(shape=(20, 20, 20))
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        op = Operator(Eq(u.forward, u.laplace))
+
+        innermost = retrieve_iteration_tree(op)[-1][-1]
+        pragmas = [str(i.ccode.value) for i in innermost.pragmas]
+        assert pragmas[0].startswith('omp simd')
+        assert ('clang loop interleave_count(4)' in pragmas) == interleaved
+
+
 @pytest.mark.parametrize("shape", [(10,), (10, 45), (20, 33), (10, 31, 45), (45, 31, 45)])
 @pytest.mark.parametrize("time_order", [2])
 @pytest.mark.parametrize("blockshape", [2, (3, 3), (9, 20), (2, 9, 11), (7, 15, 23)])
@@ -477,10 +512,11 @@ def test_cache_blocking_imperfect_nest(blockinner):
     op1 = Operator(eqns, opt=('advanced', {'blockinner': blockinner}))
 
     # First, check the generated code
-    bns, _ = assert_blocking(op1, {'x0_blk0', 'x1_blk0'})
+    # The two nests are fused in a block, the second reading the first along `z` only
+    bns, _ = assert_blocking(op1, {'x0_blk0'})
     trees = retrieve_iteration_tree(bns['x0_blk0'])
-    assert len(trees) == 1
-    assert trees[0].root.dim.is_Block
+    assert len(trees) == 2
+    assert all(i.root.dim.is_Block for i in trees)
 
     u.data[:] = 0.2
     v.data[:] = 1.5
@@ -625,9 +661,9 @@ class TestNodeParallelism:
         # skewing-like over two Eqs
         (['Eq(t0, fc[x,y+2] + fc[x-1,y+2])', 'Eq(fc[x,y+1], t0 + 1)'],
          (False, False)),
-        # two nests, each nest: outermost parallel, innermost sequential
+        # two nests fused at the outermost, parallel, each innermost sequential
         (['Eq(fc[x,y], fc[x,y+1] + fd[x-1,y])', 'Eq(fd[x-1,y+1], fd[x-1,y] + fc[x,y+1])'],
-         (True, False, True, False)),
+         (True, False, False)),
         # outermost sequential, innermost parallel w/ mixed dimensions
         (['Eq(fc[x+1,y], fc[x,y+1] + fc[x,y])', 'Eq(fc[x+1,y], 2. + fc[x,y+1])'],
          (False, True)),
@@ -695,7 +731,7 @@ class TestNodeParallelism:
         ('[Eq(f, 2*f)]', [2, 0, 0], False),
         ('[Eq(u, 2*u)]', [0, 2, 0, 0], False),
         ('[Eq(u, 2*u + f)]', [0, 3, 0, 0, 0, 0, 0], True),
-        ('[Eq(u, 2*u), Eq(f, u.dzr)]', [0, 2, 0, 0, 2, 0, 0], False)
+        ('[Eq(u, 2*u), Eq(f, u.dzr)]', [0, 2, 0, 0, 0], False)
     ])
     def test_collapsing(self, eqns, expected, blocking):
         grid = Grid(shape=(3, 3, 3))

@@ -10,8 +10,8 @@ from devito.finite_differences import EvalDerivative, IndexDerivative, Weights
 from devito.ir import (
     PARALLEL_IF_PVT, SEPARABLE, SEQUENTIAL, Cluster, ClusterGroup, ExprGeometry, Forward,
     Interval, IntervalGroup, IterationSpace, LabeledVector, Properties, Queue, Vector,
-    extrema, maximum, minimum, normalize_properties, relax_properties, unbounded, vmax,
-    vmin
+    WaitLock, extrema, maximum, minimum, normalize_properties, normalize_syncs,
+    relax_properties, unbounded, vmax, vmin
 )
 from devito.passes.clusters.cse import _cse
 from devito.passes.clusters.utils import expose_tuning_knobs
@@ -110,6 +110,9 @@ class CireTransformer:
     Abstract base class for transformers implementing a CIRE variant.
     """
 
+    #: Whether the aliases are computed only where they are read (see `shared_reads`)
+    narrow = False
+
     def __init__(self, sregistry, options, platform):
         self.sregistry = sregistry
         self.platform = platform
@@ -126,6 +129,7 @@ class CireTransformer:
     def _aliases_from_clusters(self, cgroup, exclude, meta):
         # [Clusters]_n -> [Schedule]_m
         variants = []
+        extractions = []
         for mapper in self._generate(cgroup, exclude):
             # Clusters -> AliasList
             found = collect(mapper.extracted, meta, self.opt_minstorage)
@@ -137,12 +141,29 @@ class CireTransformer:
             )
 
             variants.append(make_variant(schedule, exprs, mapper))
+            extractions.append((aliases, exprs, mapper))
 
         if not variants:
             return []
 
         # [Schedule]_m -> Schedule (s.t. best memory/flops trade-off)
-        schedule, exprs = self._select(variants)
+        variant = self._select(variants)
+
+        # The selected aliases are computed only where they are read, the
+        # trade-off of each variant weighed as if they spanned the same intervals.
+        # The temporaries of blocks recompute their halo in each block, not those of
+        # the whole grid, and the rotations reuse theirs along the same intervals
+        blocked = self.opt_block_temps and any(d.is_Block for d in meta.ispace.itdims)
+        if self.narrow and blocked and not self.opt_rotate:
+            index = [id(i) for i in variants].index(id(variant))
+            aliases, exprs, mapper = extractions[index]
+            schedule = lower_aliases(
+                shared_reads(aliases), meta, self.opt_maxpar, self.opt_block_temps,
+                read=True
+            )
+            schedule, exprs = make_variant(schedule, exprs, mapper)
+        else:
+            schedule, exprs = variant
 
         # Schedule -> Schedule (optimization)
         if self.opt_maxpar == 'basic':
@@ -158,6 +179,10 @@ class CireTransformer:
         processed, subs = lower_schedule(schedule, meta, self.sregistry,
                                          self.opt_ftemps, self.opt_min_dtype,
                                          self.opt_minmem)
+
+        # The temporaries are computed before the Clusters reading them, so they
+        # wait for the same locks, e.g. on data streamed in asynchronously
+        processed = [i.rebuild(syncs=_waits(i, cgroup)) for i in processed]
 
         # [Clusters]_k -> [Clusters]_k (optimization)
         if self.opt_multisubdomain:
@@ -423,6 +448,9 @@ class CireInvariantsDivs(CireInvariants):
 
 
 class CireDerivatives(CireTransformerLegacy):
+
+    #: Computed at every step, unlike the invariants, which are computed once
+    narrow = True
 
     def __init__(self, sregistry, options, platform):
         super().__init__(sregistry, options, platform)
@@ -709,22 +737,89 @@ def collect(extracted, meta, minstorage):
             nr = nredundants(meta.ispace, pivot)
             score = estimate_cost(pivot, True)*((na - 1) + nr)
 
-            aliases.add(pivot, aliaseds, list(mapper), distances, score)
+            aliases.add(pivot, aliaseds, list(mapper), distances, score,
+                        _read_intervals(mapper, distances))
 
     return aliases
 
 
-def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps):
+def shared_reads(aliases):
     """
-    Create a Schedule from an AliasList.
+    Return `aliases`, each read over the union of the `read_intervals` of the
+    aliases it shares a sub-expression with, directly or through others, within
+    its `intervals`: computed over the same points, they are computed together,
+    and the sub-expression once (see `_cse`), e.g. the gradient of a rotated
+    Laplacian of which each alias is a component.
+    """
+    aliases = list(aliases)
+
+    # The families of aliases sharing sub-expressions, by index, and their
+    # sub-expressions
+    families = []
+    for n, a in enumerate(aliases):
+        members, shared = {n}, _subexpressions(a.pivot)
+        for family in [f for f in families if f[1] & shared]:
+            families.remove(family)
+            members |= family[0]
+            shared |= family[1]
+        families.append((members, shared))
+    family = {n: members for members, _ in families for n in members}
+
+    processed = AliasList()
+    for n, a in enumerate(aliases):
+        reads = [i for m in family[n] for i in aliases[m].read_intervals]
+        read = [_span([i for i in reads if i.dim is interval.dim]).intersection(interval)
+                for interval in a.intervals]
+        processed.add(a.pivot, a.aliaseds, a.intervals, a.distances, a.score, read)
+    return processed
+
+
+def _span(intervals):
+    """The smallest Interval containing `intervals`, along the same Dimension."""
+    span, *others = intervals
+    for i in others:
+        span = span.union(i)
+    return span
+
+
+def _subexpressions(expr):
+    """The sums of `expr` over several points, e.g. the stencils of derivatives."""
+    return {i for i in sympy.preorder_traversal(expr)
+            if i.is_Add and len(search(i, Indexed)) > 1}
+
+
+def _read_intervals(intervals, distances):
+    """
+    The `intervals` of a Group, which span the diameters of all the Groups found
+    with it, narrowed to the `distances` at which its aliased expressions read the
+    alias, e.g. a single point along a Dimension it is not read along.
+    """
+    narrowed = []
+    for interval in intervals:
+        values = [i.fromlabel(interval.dim, 0) for i in distances]
+        try:
+            lower, upper = int(min(values)), int(max(values))
+        except TypeError:
+            # A symbolic distance, e.g. `x_m + 2`
+            narrowed.append(interval)
+            continue
+        narrowed.append(Interval(interval.dim, lower, upper))
+    return narrowed
+
+
+def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps, read=False):
+    """
+    Create a Schedule from an AliasList, with each alias computed over its
+    intervals, or if `read` only over those where it is read.
     """
     dmapper = SubIterMapper()
 
     processed = []
     for a in aliases:
+        intervals = a.read_intervals if read else a.intervals
         imapper = {
-            **{i.dim: i for i in a.intervals},
-            **{i.dim.parent: i for i in a.intervals if i.dim.is_NonlinearDerived}
+            **{i.dim: i for i in intervals},
+            **{i.dim.parent: i for i in intervals if i.dim.is_NonlinearDerived}
         }
 
         writeto = []
@@ -759,8 +854,11 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps):
             # `d` is necessarily part of the write-to region, so we have to
             # adjust the Interval's stamp. For example, consider `i=x[0,0]<1>`
             # and `interval=x[-4,4]<0>`; here we need to use `<1>` as stamp,
-            # which is what appears in `ispace`
-            interval = interval.lift(i.stamp)
+            # which is what appears in `ispace`. The alias is needed wherever
+            # the Cluster iterates, which may extend past its own points, e.g.
+            # the Cluster of an alias computed over the region of a larger one:
+            # the write-to region is the sum of the two
+            interval = interval.translate(i.lower, i.upper).lift(i.stamp)
 
             # Construct the write-to space, which will define the shape of the
             # temporary, and the iteration intervals in which it will be
@@ -1408,12 +1506,15 @@ Variant = namedtuple('Variant', 'schedule exprs')
 
 class Alias:
 
-    def __init__(self, pivot, aliaseds, intervals, distances, score):
+    def __init__(self, pivot, aliaseds, intervals, distances, score,
+                 read_intervals=None):
         self.pivot = pivot
         self.aliaseds = aliaseds
         self.intervals = intervals
         self.distances = distances
         self.score = score
+        # Within `intervals`, those where the alias is read (see `lower_aliases`)
+        self.read_intervals = intervals if read_intervals is None else read_intervals
 
     def __repr__(self):
         return f"Alias<<{self.pivot}>>"
@@ -1467,9 +1568,10 @@ class AliasList:
     def __iter__(self):
         yield from self._list
 
-    def add(self, pivot, aliaseds, intervals, distances, score):
+    def add(self, pivot, aliaseds, intervals, distances, score, read_intervals=None):
         assert len(aliaseds) == len(distances)
-        self._list.append(Alias(pivot, aliaseds, intervals, distances, score))
+        self._list.append(Alias(pivot, aliaseds, intervals, distances, score,
+                                read_intervals))
 
     def update(self, aliases):
         self._list.extend(aliases)
@@ -1739,3 +1841,14 @@ class SubIterMapper(dict):
         di = self[d] = IncrDimension(name, d, m, pd.symbolic_size, 1, pd.step)
 
         return di
+
+
+def _waits(cluster, readers):
+    """
+    The syncs of `cluster`, a temporary of `readers`, with the WaitLocks of `readers`
+    along its Dimensions.
+    """
+    dimensions = set(cluster.ispace.dimensions)
+    waits = [{d: [s for s in v if isinstance(s, WaitLock)]}
+             for c in readers for d, v in c.syncs.items() if d in dimensions]
+    return normalize_syncs(cluster.syncs, *waits)
