@@ -1,5 +1,6 @@
 import pickle
 from ctypes import c_uint64, c_void_p
+from itertools import permutations
 
 import numpy as np
 import pytest
@@ -24,8 +25,8 @@ from devito.symbolics import (  # noqa
     FieldFromComposite, FieldFromPointer, IndexedPointer, IntDiv, ListInitializer,
     Namespace, ReservedWord, RoundUp, Rvalue, SizeOf, VectorAccess, cast, evalrel,
     has_integer_args, pow_to_mul, q_negative, q_positive, retrieve_derivatives,
-    retrieve_functions, retrieve_indexed, subs_if_composite, unevaluate, uxreplace,
-    xreplace_indices
+    retrieve_functions, retrieve_indexed, subs_if_composite, subs_op_args, unevaluate,
+    uxreplace, xreplace_indices
 )
 from devito.symbolics.unevaluation import Add as UnevalAdd
 from devito.symbolics.unevaluation import Mul as UnevalMul
@@ -1478,6 +1479,91 @@ class TestUxreplace:
         reference.apply()
         candidate.apply()
         assert np.allclose(out.data, ref.data)
+
+
+@pytest.mark.parametrize('func, values, expected', [
+    (Max, (3, 8), 8),
+    (Max, (0, 8), 8),
+    (Max, (-3, 0), 0),
+    (Max, (-3, 0, 2, 8), 8),
+    (Max, (1.5, 2.5), 2.5),
+    (Min, (3, 8), 3),
+    (Min, (0, 8), 0),
+    (Min, (-3, 0), -3),
+    (Min, (-3, 0, 2, 8), -3),
+    (Min, (1.5, 2.5), 1.5),
+])
+def test_minmax_numbers(func, values, expected):
+    """Min/Max of numbers is the smallest/largest one, whatever the order."""
+    for args in permutations(values):
+        assert func(*args) == expected
+
+
+def test_minmax_mixed():
+    """Only the numbers are compared when there also are symbolic arguments."""
+    x = Dimension(name='x')
+
+    assert Max(x, 3, 8) == Max(x, 8)
+    assert Min(x, 3, 8) == Min(x, 3)
+    assert isinstance(Max(x, 3, 8), Max)
+    assert isinstance(Min(x, 3, 8), Min)
+
+
+def test_minmax_numbers_operator():
+    """The generated code uses the correct Min/Max of two numbers."""
+    grid = Grid(shape=(4,))
+    f = Function(name='f', grid=grid)
+    g = Function(name='g', grid=grid)
+
+    Operator([Eq(f, Max(3, 8)), Eq(g, Min(3, 8))]).apply()
+
+    assert np.all(f.data == 8)
+    assert np.all(g.data == 3)
+
+
+def test_minmax_differentiable():
+    """Min/Max are differentiable, and remain so after a substitution."""
+    grid = Grid(shape=(4, 4))
+    u = Function(name='u', grid=grid, space_order=2)
+    v = Function(name='v', grid=grid, space_order=2)
+    w = Function(name='w', grid=grid, space_order=2)
+
+    for func in (Min, Max):
+        expr = func(u, v).subs(u, w)
+        assert expr == func(w, v)
+        assert isinstance(expr, func)
+        assert expr.dx == func(w, v).dx
+
+
+@pytest.mark.parametrize('expr, expected', [
+    ('x_M - x_m + 1', 9),
+    ('Min(x_M, x_m)', 2),
+    ('Max(x_M, x_m)', 10),
+    ('8*Max(x_M - x_m, 0)', 64),
+    ('8*Max(x_m - x_M, 0)', 0),
+    ('Min(x_M, Max(x_m, 3)) + 1', 4),
+])
+def test_subs_op_args(expr, expected):
+    """Substituting all of the arguments gives a number."""
+    x = Dimension(name='x')
+    expr = eval(expr, {'Min': Min, 'Max': Max,
+                       'x_m': x.symbolic_min, 'x_M': x.symbolic_max})
+
+    value = subs_op_args(expr, {'x_m': 2, 'x_M': 10})
+
+    assert value.is_Number
+    assert value == expected
+
+
+def test_subs_op_args_partial():
+    """The symbols without a corresponding argument are left untouched."""
+    x = Dimension(name='x')
+    y = Dimension(name='y')
+    expr = Min(x.symbolic_min, x.symbolic_max, y.symbolic_max)
+
+    value = subs_op_args(expr, {'x_m': 2, 'x_M': 10})
+
+    assert value == Min(2, y.symbolic_max)
 
 
 def test_minmax():
