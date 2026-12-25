@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import sympy
 
-from devito import NODE, Differentiable, Eq, Function, Grid, Operator, TimeDimension
+from devito import NODE, Differentiable, Eq, Function, Grid, Operator, TimeDimension, sqrt
 from devito.finite_differences.differentiable import (
     Add, EvalDerivative, Mul, Pow, SafeInv, deep_priority, diffify, highest_priority,
     interp_for_fd
@@ -50,6 +50,25 @@ def test_diffify():
     addition2 = diffify(sympy.Add(*[a, sympy.Mul(*[e, a.dx])]))
     assert isinstance(addition2, Add)
     assert all(isinstance(a, Differentiable) for a in addition2.args)
+
+
+def test_diffify_nested():
+    """
+    SymPy rebuilds the terms of a sum while collecting their coefficients, which
+    may nest SymPy objects. All of them must be turned into Differentiable, or
+    the Functions underneath cannot be evaluated at a different location.
+    """
+    grid = Grid((10, 10))
+    x = grid.dimensions[0]
+    a = Function(name="a", grid=grid)
+    e = Function(name="e", grid=grid)
+    sa = Function(name="as", grid=grid, staggered=x)
+
+    # A SymPy Pow within a SymPy Mul
+    assert (2*a**2 + 1.)._eval_at(sa) == 2*a._eval_at(sa)**2 + 1.
+
+    # A SymPy Mul within a SymPy Pow within a SymPy Mul
+    assert (2*sqrt(a*e) + 1.)._eval_at(sa) == 2*sqrt((a*e)._eval_at(sa)) + 1.
 
 
 @pytest.mark.parametrize('sign', [1, -1])
