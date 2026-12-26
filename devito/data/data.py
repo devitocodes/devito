@@ -325,8 +325,11 @@ class Data(np.ndarray):
                 # `val` is replicated, `self` is decomposed -> `val` gets decomposed
                 glb_idx = self._normalize_index(glb_idx)
                 glb_idx, val = self._process_args(glb_idx, val)
-                val_idx = [index_dist_to_repl(i, dec) for i, dec in
-                           zip(glb_idx, self._decomposition, strict=True)]
+                val_idx = [owned_positions(i, dec)
+                           if isinstance(i, slice) and dec is not None
+                           else index_dist_to_repl(i, dec)
+                           for i, dec in zip(glb_idx, self._decomposition,
+                                             strict=True)]
                 if NONLOCAL in val_idx:
                     # no-op
                     return
@@ -339,19 +342,11 @@ class Data(np.ndarray):
                 # * one of them is 1
                 # Conceptually, below we apply the same rule
                 val_idx = val_idx[len(val_idx)-len(val.shape):]
-                processed = []
-                # Handle step size > 1
-                for i, j in zip(glb_idx, val_idx, strict=False):
-                    if isinstance(i, slice) and i.step is not None and i.step > 1 and \
-                            j.stop > j.start:
-                        processed.append(slice(j.start, j.stop, 1))
-                    else:
-                        processed.append(j)
                 # An axis `val` broadcasts along carries the same value for every
                 # rank, so it must be taken whole rather than cut down to this
                 # rank's share of the destination
                 val_idx = tuple(slice(None) if n == 1 else j
-                                for j, n in zip(processed, val.shape, strict=True))
+                                for j, n in zip(val_idx, val.shape, strict=True))
             elif is_windowed(val):
                 # Read all of it, there is no decomposition to restrict it to
                 val_idx = tuple(slice(0, s) for s in val.shape)
@@ -384,6 +379,28 @@ class Data(np.ndarray):
             processed = [slice(i.start, i.stop, 1) if
                          (isinstance(i, slice) and i.step is None)
                          else i for i in items]
+            # Resolve slice bounds against the global axis size as NumPy does:
+            # with a negative step a `stop` of -1 means the last entry rather
+            # than "past the first one", and bounds beyond either end are clipped
+            naxes = min(self.ndim, len(self._modulo), len(self._decomposition))
+            for axis, i in enumerate(processed[:naxes]):
+                if not isinstance(i, slice) or self._modulo[axis]:
+                    continue
+                dec = self._decomposition[axis]
+                size = self.shape[axis] if dec is None else dec.size
+                if i.step > 0:
+                    start, stop = (b if b is None or b >= 0 else max(b + size, 0)
+                                   for b in (i.start, i.stop))
+                    processed[axis] = slice(start, stop, i.step)
+                    continue
+                start, stop, step = i.indices(size)
+                if not range(start, stop, step):
+                    processed[axis] = slice(0, 0, 1)
+                    continue
+                # Bounds left open stay open
+                start = None if i.start is None else start
+                stop = None if i.stop is None or stop < 0 else stop
+                processed[axis] = slice(start, stop, step)
             return as_tuple(processed)
 
     def _process_args(self, idx, val):
@@ -399,17 +416,22 @@ class Data(np.ndarray):
             transform = []
             for j, k in zip(idx, self._distributor.glb_shape, strict=True):
                 if isinstance(j, slice) and j.step is not None and j.step < 0:
-                    stop = None if j.start is None else j.start + 1
-                    if j.stop is None and j.start is None:
-                        start = int(np.mod(k-1, -j.step))
-                    elif j.stop is None:
-                        start = int(np.mod(j.start, -j.step))
+                    # The same entries in increasing order; `val` is flipped
+                    # along this axis to match
+                    selected = range(*j.indices(k))
+                    if selected:
+                        processed.append(slice(selected[-1], selected[0] + 1,
+                                               -selected.step))
                     else:
-                        start = j.stop + 1
-                    processed.append(slice(start, stop, -j.step))
-                    transform.append(slice(None, None, np.sign(j.step)))
+                        processed.append(slice(0, 0, 1))
+                    transform.append(slice(None, None, -1))
                 else:
                     processed.append(j)
+                    if isinstance(j, slice):
+                        transform.append(slice(None))
+            # Axes indexed by an integer have no counterpart in `val`, and `val`
+            # may broadcast along leading axes
+            transform = transform[max(len(transform) - len(val.shape), 0):]
             if isinstance(val, Data) and len(transform) > 0 and \
                     len(val._distributor.shape) > len(val.shape):
                 # Rebuild the distributor since the dimension of the slice
