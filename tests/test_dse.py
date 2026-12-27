@@ -967,6 +967,34 @@ class TestAliases:
         op1(time_M=1, u=u1)
         assert np.all(u.data == u1.data)
 
+    @pytest.mark.parametrize('ndim,form,narrays', [
+        (2, 'dy.dx', 2), (3, 'dz.dy', 2), (2, 'dx.dy', 1), (3, 'dx.dy', 1)
+    ])
+    @pytest.mark.parametrize('blocklevels', [0, 1])
+    def test_nested_derivatives(self, ndim, form, narrays, blocklevels):
+        """
+        The derivatives within the temporaries of derivatives are extracted in turn,
+        and the temporaries compute the same as without them. A temporary along `y`
+        alone is computed within the loop along `x` reading it, where its own
+        temporaries, along `x` too, cannot be.
+        """
+        grid = Grid(shape=(24,)*ndim, dtype=np.float64)
+        f, g, h = (Function(name=n, grid=grid, space_order=4) for n in 'fgh')
+        rng = np.random.default_rng(0)
+        for function in (f, g):
+            function.data_with_halo[:] = rng.random(function.shape_with_halo)
+        outer, last = form.split('.')
+        eq = Eq(h, getattr(getattr(f.dx*g, outer), last))
+
+        Operator(eq, opt='noop')()
+        expected = norm(h)
+        h.data[:] = 0
+        op = Operator(eq, opt=('advanced', {'blocklevels': blocklevels}))
+        op()
+
+        assert np.isclose(norm(h), expected, rtol=1e-12)
+        assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == narrays
+
     def test_take_largest_derivative(self):
         """
         Check that CIRE is able to automatically schedule the largest degree
@@ -981,8 +1009,9 @@ class TestAliases:
 
         op = Operator(eq, opt=('cire-sops'))
 
-        assert op._profiler._sections['section0'].sops == 84
-        assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 1
+        assert op._profiler._sections['section0'].sops == 29
+        # One temporary per derivative, each read by the next
+        assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 4
 
     def test_nested_invariants_v1(self):
         """
@@ -1859,14 +1888,16 @@ class TestAliases:
         assert len(arrays) == 10
         assert len(FindNodes(VExpanded).visit(pbs['x0_blk0'])) == 6
 
-    @pytest.mark.parametrize('so_ops', [(4, 31), (8, 69)])
+    @pytest.mark.parametrize('so_ops', [(4, 23, 31), (8, 47, 69)])
     @pytest.mark.parametrize('rotate', [False, True])
     @switchconfig(profiling='advanced')
     def test_tti_adjoint_akin(self, so_ops, rotate):
         """
         Extrapolated from TTI adjoint.
         """
-        so, exp_ops = so_ops
+        # Without rotations, the derivatives of `field` are extracted from `Gz` too
+        so, exp_ops, rotated_ops = so_ops
+        exp_ops = rotated_ops if rotate else exp_ops
         to = 2
         soh = so // 2
         T = transpose
@@ -1919,8 +1950,9 @@ class TestAliases:
         # Check code generation
         assert summary[('section1', None)].ops == exp_ops
         bns, pbs = assert_blocking(op1, {'x0_blk0'})
-        assert len([i for i in FindSymbols().visit(bns['x0_blk0']) if i.is_Array]) == 5
-        assert len(FindNodes(VExpanded).visit(pbs['x0_blk0'])) == 1
+        arrays = [i for i in FindSymbols().visit(bns['x0_blk0']) if i.is_Array]
+        assert len(arrays) == (5 if rotate else 6)
+        assert len(FindNodes(VExpanded).visit(pbs['x0_blk0'])) == (1 if rotate else 2)
 
     @switchconfig(profiling='advanced')
     def test_tti_adjoint_akin_v2(self):
@@ -3275,7 +3307,7 @@ class TestTTI:
 
     @switchconfig(profiling='advanced')
     @pytest.mark.parametrize('space_order,exp_ops,exp_arrays', [
-        (4, 120, 6), (8, 223, 7)
+        (4, 120, 6), (8, 156, 9)
     ])
     def test_opcounts_adjoint(self, space_order, exp_ops, exp_arrays):
         wavesolver = self.tti_operator(space_order=space_order,
