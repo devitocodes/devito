@@ -13,8 +13,8 @@ from devito.ir import DummyEq, IMask, Interval, IterationSpace, SymbolRegistry
 from devito.ir.iet import (
     Call, Callable, CGen, Conditional, Definition, Dereference, DeviceCall, DummyExpr,
     ElementalFunction, FindApplications, FindNodes, FindSymbols, Iteration, KernelLaunch,
-    Lambda, List, Switch, Transformer, Uxreplace, filter_iterations, make_callable,
-    iet_build, iet_build_virtual, make_efunc, retrieve_iteration_tree
+    Lambda, List, Switch, Transformer, Uxreplace, filter_iterations, iet_build,
+    iet_build_virtual, make_callable, make_efunc, retrieve_iteration_tree
 )
 from devito.ir.iet.visitors import sorted_efuncs
 from devito.ir.stree import NodeExprs, NodeIteration, ScheduleTree
