@@ -462,21 +462,39 @@ class CireDerivatives(CireTransformerLegacy):
     def process(self, clusters):
         processed = []
         for c in clusters:
-            # Rule out Dimension-independent dependencies, e.g.:
-            # r0 = ...
-            # u[x, y] = ... r0*a[x, y] ...
-            exclude = {i.source.access for i in c.scope.d_flow.independent()}
-
-            # TODO: to process third- and higher-order derivatives, we could
-            # extend this by calling `_aliases_from_clusters` repeatedly until
-            # `made` is empty. To be investigated
-            made = self._aliases_from_clusters(
-                ClusterGroup(c), exclude, self._lookup_key(c)
-            )
-
-            processed.extend(flatten(made) or [c])
+            processed.extend(self._nested(c))
 
         return processed
+
+    def _nested(self, c):
+        """
+        Return `c` with its derivatives replaced by temporaries, after the Clusters
+        of those temporaries, each after those of its own derivatives in turn, e.g.
+        the terms of a third derivative.
+        """
+        # Rule out Dimension-independent dependencies, e.g.:
+        # r0 = ...
+        # u[x, y] = ... r0*a[x, y] ...
+        exclude = {i.source.access for i in c.scope.d_flow.independent()}
+
+        made = self._aliases_from_clusters(
+            ClusterGroup(c), exclude, self._lookup_key(c)
+        )
+        if not made:
+            return [c]
+
+        *temporaries, rebuilt = made
+        processed = []
+        for t in temporaries:
+            nested = self._nested(t)
+            # A temporary not stored along a Dimension is computed in the same
+            # iteration as its readers along it, where its own temporaries cannot
+            # extend along it
+            if not all(_stored_along(t, i) for i in nested[:-1]):
+                nested = [t]
+            processed.extend(nested)
+
+        return processed + [rebuilt]
 
     def _generate(self, cgroup, exclude):
         if not cgroup.is_dense:
@@ -807,6 +825,16 @@ def _read_intervals(intervals, distances):
     return narrowed
 
 
+def _stored_along(temporary, cluster):
+    """
+    True if the temporary Arrays written by `temporary` are stored along each
+    Dimension along which `cluster` iterates past its points.
+    """
+    stored = {d.root for e in temporary.exprs for d in e.lhs.function.dimensions}
+    return all(i.dim.root in stored for i in cluster.ispace
+               if (i.lower, i.upper) != (0, 0))
+
+
 def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps, read=False):
     """
     Create a Schedule from an AliasList, with each alias computed over its
@@ -826,6 +854,7 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps, read=False):
         intervals = {}
         sub_iterators = {}
         indicess = [[] for _ in a.distances]
+        bounds = {i.dim: i for i in meta.ispace}
         for i in meta.ispace:
             d = i.dim
 
@@ -869,7 +898,9 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps, read=False):
                     writeto.append(interval)
                     intervals[d] = interval
                 else:
+                    # The Cluster may iterate past its own points along the parent
                     pd = d.parent
+                    interval = interval.translate(bounds[pd].lower, bounds[pd].upper)
                     writeto.append(interval.relaxed)
                     # The lower/upper bounds belong to the parent BlockDimension
                     intervals[d] = interval.zero()
@@ -879,12 +910,14 @@ def lower_aliases(aliases, meta, opt_maxpar, opt_block_temps, read=False):
                 intervals[d] = interval
 
             di = sub_iterators.get(d, d)
+            # A sub-iterator counts from where the Cluster starts, `i.lower` away
+            start = i.lower if d in sub_iterators else 0
 
             # Given the iteration `interval`, lower distances to indices
             for distance, indices in zip(a.distances, indicess, strict=True):
                 v = distance[d] or 0
                 try:
-                    indices.append(di - interval.lower + v)
+                    indices.append(di - interval.lower + start + v)
                 except TypeError:
                     indices.append(di)
 
