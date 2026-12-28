@@ -12,6 +12,7 @@ from devito import (
     switchconfig, switchenv
 )
 from devito.arch import Cpu64, Device, get_cpu_info, get_gpu_info
+from devito.arch.compiler import NvidiaCompiler
 from devito.exceptions import InvalidArgument
 from devito.ir import (
     Call, Conditional, Expression, FindNodes, FindSymbols, Section, Transfer,
@@ -399,6 +400,24 @@ class Bundle(SubDomain):
 
 class TestStreaming:
 
+    @pytest.fixture
+    def unbuffered_tasking(self):
+        """
+        Work around an NVHPC OpenACC bug in staged transfers to pageable memory.
+
+        The advanced profiler's `acc wait` at time-loop exit can take over the
+        final copy from the pinned staging buffer. The worker's `acc wait(qid)`
+        can then return before the main thread finishes that copy.
+
+        Basic profiling omits the extra wait. Use INFO as well since DEBUG and
+        PERF automatically promote basic profiling to advanced.
+        """
+        nvhpc = (configuration['language'] == 'openacc' and
+                 isinstance(configuration['compiler'], NvidiaCompiler))
+        with switchconfig(condition=nvhpc, profiling='basic', log_level='INFO'):
+            yield
+
+    @pytest.mark.usefixtures('unbuffered_tasking')
     @pytest.mark.parametrize('opt', [
         ('tasking', 'orchestrate'),
         ('tasking', 'orchestrate', {'linearize': True}),
@@ -444,6 +463,7 @@ class TestStreaming:
 
         assert np.all(u.data[nt-1] == 8)
 
+    @pytest.mark.usefixtures('unbuffered_tasking')
     def test_tasking_fused(self):
         nt = 10
         bundle0 = Bundle()
@@ -488,6 +508,7 @@ class TestStreaming:
         assert np.all(u.data[nt-1] == 9)
         assert np.all(v.data[nt-1] == 9)
 
+    @pytest.mark.usefixtures('unbuffered_tasking')
     def test_tasking_unfused_two_locks(self):
         nt = 10
         bundle0 = Bundle()
@@ -536,6 +557,7 @@ class TestStreaming:
         assert np.all(u.data[nt-1] == 9)
         assert np.all(v.data[nt-1] == 9)
 
+    @pytest.mark.usefixtures('unbuffered_tasking')
     def test_tasking_forcefuse(self):
         nt = 10
         bundle0 = Bundle()
@@ -621,6 +643,7 @@ class TestStreaming:
         assert len(piters) == 1
         assert isinstance(piters.pop(), OmpIteration)
 
+    @pytest.mark.usefixtures('unbuffered_tasking')
     def test_tasking_multi_output(self):
         nt = 10
         bundle0 = Bundle()
@@ -1319,6 +1342,7 @@ class TestStreaming:
         assert np.all(u.data == u1.data)
         assert np.all(v.data == v1.data)
 
+    @pytest.mark.usefixtures('unbuffered_tasking')
     def test_tasking_over_compiler_generated(self):
         nt = 10
         bundle0 = Bundle()
