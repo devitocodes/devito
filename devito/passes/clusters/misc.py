@@ -1,13 +1,14 @@
-from itertools import groupby, product
+from itertools import combinations, groupby, product
 
 from devito.ir.clusters import Queue, cluster_pass
 from devito.ir.support import SEPARABLE, Scope
 from devito.passes.clusters.utils import in_critical_region
-from devito.symbolics import pow_to_mul
+from devito.symbolics import pow_to_mul, retrieve_indexed
 from devito.tools import Stamp, flatten, timed_pass
 from devito.types import Hyperplane
 
-__all__ = ['Lift', 'fission', 'optimize_hyperplanes', 'optimize_pows']
+__all__ = ['Lift', 'fission', 'fission_writes', 'optimize_hyperplanes',
+           'optimize_pows']
 
 
 class Lift(Queue):
@@ -186,6 +187,92 @@ def fission(clusters):
                                    ..
     """
     return Fission().process(clusters)
+
+
+@timed_pass()
+def fission_writes(clusters):
+    """
+    Split the Clusters writing more than one Function into one Cluster per group
+    of Functions sharing scalar temporaries, each in an innermost loop of its own.
+
+        for z                           for z
+          r0 = ...                        r0 = ...
+          a[z] = f(r0, ...)    -->        a[z] = f(r0, ...)
+          b[z] = g(r0, ...)               b[z] = g(r0, ...)
+          c[z] = h(...)                 for z
+                                          c[z] = h(...)
+
+    Fewer arrays are read in each loop, and nothing is computed twice. A Cluster is
+    split only if no dependence runs between its groups, and if it writes no Array.
+
+    Parameters
+    ----------
+    clusters : tuple of Clusters
+        Input Clusters, subject of the pass.
+    """
+    return [i for c in clusters for i in _fission_writes(c)]
+
+
+def _fission_writes(cluster):
+    """`cluster` split by the groups of Functions it writes, if any."""
+    if not cluster.ispace.itdims:
+        return [cluster]
+
+    exprs = cluster.exprs
+    scalars = {e.lhs: e for e in exprs if e.lhs.is_Symbol}
+    writes = [e for e in exprs if not e.lhs.is_Symbol]
+    if any(e.lhs.function.is_Array for e in writes):
+        return [cluster]
+    functions = sorted({e.lhs.function for e in writes}, key=lambda f: f.name)
+    if len(functions) < 2:
+        return [cluster]
+
+    # The expressions of each Function, with the scalar temporaries they read
+    groups = [_with_scalars({e for e in writes if e.lhs.function is f}, scalars)
+              for f in functions]
+
+    # Two groups sharing a scalar temporary that reads an array one of them does
+    # not read otherwise stay together. Each computes the other shared ones
+    merged = True
+    while merged:
+        merged = False
+        for g0, g1 in combinations(groups, 2):
+            shared = g0 & g1
+            if any(_reads([e]) - _reads(g - shared) for e in shared for g in (g0, g1)):
+                groups = [g for g in groups if g not in (g0, g1)] + [g0 | g1]
+                merged = True
+                break
+    if len(groups) < 2:
+        return [cluster]
+
+    # No dependence may run between the expressions of two different groups
+    for dep in Scope(exprs).d_all_gen():
+        source, sink = exprs[dep.source.timestamp], exprs[dep.sink.timestamp]
+        if not any(source in g and sink in g for g in groups):
+            return [cluster]
+
+    innermost = cluster.ispace.itdims[-1]
+    return [cluster.rebuild(exprs=[e for e in exprs if e in g],
+                            ispace=cluster.ispace.lift(innermost, Stamp()))
+            for g in groups]
+
+
+def _with_scalars(exprs, scalars):
+    """`exprs` with the scalar temporaries in `scalars` they read, in turn."""
+    needed = set(exprs)
+    queue = list(exprs)
+    while queue:
+        e = queue.pop()
+        for i in e.rhs.free_symbols & set(scalars):
+            if scalars[i] not in needed:
+                needed.add(scalars[i])
+                queue.append(scalars[i])
+    return frozenset(needed)
+
+
+def _reads(exprs):
+    """The Functions and arrays `exprs` read."""
+    return {i.function for e in exprs for i in retrieve_indexed(e.rhs)}
 
 
 @timed_pass()
