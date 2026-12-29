@@ -110,6 +110,9 @@ class DeviceOperatorMixin:
         o['deriv-schedule'] = oo.pop('deriv-schedule', cls.DERIV_SCHEDULE)
         o['deriv-unroll'] = oo.pop('deriv-unroll', False)
 
+        # Loop fission
+        o['fission-writes'] = oo.pop('fission-writes', False)
+
         # Misc
         o['opt-comms'] = oo.pop('opt-comms', True)
         o['linearize'] = oo.pop('linearize', False)

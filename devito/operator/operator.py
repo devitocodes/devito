@@ -33,9 +33,10 @@ from devito.operator.profiling import create_profile
 from devito.operator.registry import operator_selector
 from devito.parameters import configuration
 from devito.passes import (
-    Graph, error_mapper, finalize_args, generate_implicit, generate_macros, is_on_device,
-    lower_dtypes, lower_index_derivatives, lower_local_scatters, lower_local_sums,
-    minimize_symbols, optimize_pows, split_rows, subsampling, unevaluate
+    Graph, error_mapper, finalize_args, fission_writes, generate_implicit,
+    generate_macros, is_on_device, lower_dtypes, lower_index_derivatives,
+    lower_local_scatters, lower_local_sums, minimize_symbols, optimize_pows, split_rows,
+    subsampling, unevaluate
 )
 from devito.symbolics import estimate_cost, subs_op_args
 from devito.tools import (
@@ -434,6 +435,10 @@ class Operator(Callable):
         # Weights by row become constants over ranges of rows, after the backend
         # passes, CIRE's temporaries among them
         clusters = split_rows(clusters, **kwargs)
+
+        # A loop per group of Functions written, if requested
+        if kwargs['options'].get('fission-writes'):
+            clusters = fission_writes(clusters)
 
         # Operation count after specialization
         final_ops = sum(estimate_cost(c.exprs) for c in clusters if c.is_dense)
