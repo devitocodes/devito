@@ -485,9 +485,29 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
 
     @cached_property
     def _metadata(self):
-        ret = [self.dims] + [getattr(self, i) for i in self.__rkwargs__]
-        ret.append(self.expr.staggered or (None,))
-        return tuple(ret)
+        """
+        The type of the Derivative, but for its `x0`, with where its argument is and
+        where it is evaluated, along each Dimension it moves its argument along.
+
+        Two Derivatives of the same metadata are one of the sum of their arguments,
+        however these are indexed.
+        """
+        rkwargs = tuple(getattr(self, k) for k in self.__rkwargs__ if k != 'x0')
+        dims = self._moved
+        points = tuple(zip(dims, self._located(self.expr),
+                           (self._evaluated(d) for d in dims), strict=True))
+        return (self.dims, rkwargs, points)
+
+    @cached_property
+    def _moved(self):
+        """The Dimensions along which the Derivative moves its argument, sorted."""
+        return tuple(sorted({*self.dims, *self.x0}, key=lambda d: d.name))
+
+    def _evaluated(self, dim):
+        """The point along `dim` the Derivative is evaluated at."""
+        indexed = index(self.expr, dim)
+        return sympy.sympify(self.x0.get(dim, indexed)) - indexed + \
+            position(self.expr, dim)
 
     def _filter_dims(self, col, as_tuple=False, neg=False):
         """
@@ -628,8 +648,10 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
             # If `expr` has both staggered and non-staggered terms such as
             # `(u(x + h_x/2) + v(x)).dx` then we exploit linearity of FD to split
             # it into `u(x + h_x/2).dx` and `v(x).dx`, since they require
-            # different FD indices
+            # different FD indices, unless they are all at the same points
             mapper = as_mapper(self.expr._args_diff, lambda i: i.staggered)
+            if len({self._located(a) for a in self.expr._args_diff}) == 1:
+                mapper = {None: self.expr._args_diff}
             if len(mapper) == 1:
                 # All terms have the same staggering, we can use expr as is
                 return self._rebuild(self.expr, **rkw)
@@ -680,6 +702,10 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
         # types of discretizations
         return self._eval_fd(self.expr, **kwargs)
 
+    def _located(self, expr):
+        """Where the values of `expr` are, along the Dimensions `self` moves them."""
+        return tuple(position(expr, d) for d in self._moved)
+
     @property
     def _eval_deriv(self):
         return self._eval_fd(self.expr)
@@ -715,8 +741,11 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
 
         # Differentiation is linear, and a sum of terms at different staggered
         # locations must use it: `Add` reports its first argument's location,
-        # so `x0` would shift the other terms off the point they sat at.
-        if expr.is_Add and any(len(indices_at(expr, d)) > 1 for d in self.dims):
+        # so `x0` would shift the other terms off the point they sat at. Terms at
+        # the same points stay together, however they are indexed
+        if expr.is_Add and any(len(indices_at(expr, d)) > 1 for d in self.dims) and \
+                len({self._located(a) for a in expr.args
+                     if indices_at(a, self.dims[0])}) > 1:
             return expr.func(*[self._eval_fd(a, **kwargs) for a in expr.args])
 
         # The SubDomain mask read by a halo=0 derivative can't be shifted again

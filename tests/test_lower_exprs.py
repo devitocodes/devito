@@ -224,6 +224,32 @@ class TestCollectDerivatives:
 
         assert eq == leq
 
+    def test_collection_located(self):
+        """
+        Derivatives of arguments at the same points, evaluated at the same points,
+        are collected however their arguments are indexed.
+        """
+        grid = Grid(shape=(32, 32))
+        x, _ = grid.dimensions
+        h = x.spacing
+        u = Function(name='u', grid=grid, space_order=4)
+        w = Function(name='w', grid=grid, space_order=4, staggered=x)
+        q = Function(name='q', grid=grid, space_order=4, staggered=x)
+        rng = np.random.default_rng(0)
+        u.data[:] = rng.random(u.shape)
+        w.data[:] = rng.random(w.shape)
+
+        # `w.dx` is at the nodes, as `u` is, though indexed half a point after
+        eq = Eq(q, u.dx(x0={x: x + h/2}) + w.dx(x0={x: x}).dx(x0={x: x + h}))
+        leq = collect_derivatives([eq])[0]
+        assert len([d for d in leq.find(Derivative) if d.dims == (x,)]) == 2
+
+        results = []
+        for collect in (False, True):
+            Operator(eq, opt=('advanced', {'deriv-collect': collect}))()
+            results.append(np.array(q.data))
+        assert np.allclose(*results, rtol=1e-5, atol=1e-5*np.abs(results[0]).max())
+
     def test_nocollection_mixed_order(self):
         grid = Grid(shape=(10, 10))
 

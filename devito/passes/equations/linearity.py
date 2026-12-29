@@ -2,10 +2,12 @@ from collections import Counter
 from contextlib import suppress
 from functools import singledispatch
 from itertools import product
+from operator import attrgetter
 
 import sympy
 
 from devito.finite_differences.curvilinear import physical_grid
+from devito.finite_differences.interpolation import index, position
 from devito.symbolics import reuse_if_untouched
 from devito.tools import as_mapper, flatten, split, timed_pass
 
@@ -236,19 +238,32 @@ def _(expr):
         return reuse_if_untouched(expr, args)
 
     # Map by type of derivative
-    # Note: `D0(a) + D1(b) == D(a + b)` <=> `D0` and `D1`'s metadata match,
-    # i.e. they are the same type of derivative
-    mapper = as_mapper(derivs, lambda i: i._metadata)
+    # Note: `D0(a) + D1(b) == D(a + b)` <=> `D0` and `D1` are the same type of
+    # derivative, with `a` and `b` at the same points and evaluated at the same
+    # points, however `a` and `b` are indexed
+    mapper = as_mapper(derivs, attrgetter('_metadata'))
     if len(mapper) == len(derivs):
         return expr
 
     args = list(others)
     for v in mapper.values():
-        c = v[0]
-        if len(v) == 1:
-            args.append(c)
-        else:
-            args.append(c._rebuild(expr=expr.func(*[i.expr for i in v])))
+        args.extend(_collected(v, expr.func))
     expr = expr.func(*args)
 
     return expr
+
+
+def _collected(derivs, func):
+    """
+    The `derivs` of the same type as one derivative of the sum of their arguments,
+    with the `x0` of that sum, or as they are if it would not write where they do.
+    """
+    c = derivs[0]
+    summed = func(*[i.expr for i in derivs])
+    if all(i.x0 == c.x0 for i in derivs):
+        return [c._rebuild(expr=summed)]
+    x0 = {d: c._evaluated(d) - position(summed, d) + index(summed, d) for d in c.x0}
+    collected = c._rebuild(expr=summed, x0=x0)
+    if any(position(collected, d) != position(c, d) for d in c._moved):
+        return list(derivs)
+    return [collected]

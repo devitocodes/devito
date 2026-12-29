@@ -1691,7 +1691,7 @@ class TestAliases:
 
         # Also check against expected operation count to make sure
         # all redundancies have been detected correctly
-        assert summary[('section0', None)].ops == 93
+        assert summary[('section0', None)].ops == 81
 
     @pytest.mark.parametrize('so_ops', [(4, 113)])
     @switchconfig(profiling='advanced')
