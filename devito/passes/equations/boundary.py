@@ -12,8 +12,10 @@ def lower_boundary(expressions):
     after each of them come, slab by slab, the equations the Boundaries
     define there. Boundaries reaching the same slab compose in the order they
     were given: the first receives the update as written, each next one the
-    equations of its field the previous ones defined, which it replaces with
-    its own; the other equations are kept. An equation object defined more
+    equations of its field the previous ones defined on the slab, which it
+    replaces with its own; the other equations, such as those a Boundary
+    defines elsewhere, are kept. Each Boundary first applies its
+    `subs` to the equations it receives. An equation object defined more
     than once, such as one a Boundary shares between the updates reading it,
     is written once, where first defined. The expressions are still
     unevaluated, so a Boundary sees the derivatives as the user wrote them.
@@ -60,11 +62,12 @@ def lower_boundary(expressions):
                 if not any(region is r for r in b.regions):
                     continue
                 if defined is None:
-                    defined = list(as_tuple(b.defines(e, region)))
+                    defined = list(as_tuple(b.defines(b.substitute(e), region)))
                 else:
                     defined = [j for i in defined
-                               for j in (as_tuple(b.defines(i, region))
-                                         if _writes(i) & b.components else (i,))]
+                               for j in (as_tuple(b.defines(b.substitute(i), region))
+                                         if _writes(i) & b.components
+                                         and i.subdomain is region else (i,))]
             for i in defined or ():
                 if id(i) not in written:
                     written.add(id(i))

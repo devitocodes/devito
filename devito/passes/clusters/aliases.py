@@ -626,7 +626,11 @@ def collect(extracted, meta, minstorage):
             unseen.remove(u)
         group = Group(group, ispace=meta.ispace)
 
-        k = group.dimensions_translated if minstorage else group.dimensions
+        try:
+            k = group.dimensions_translated if minstorage else group.dimensions
+        except ValueError:
+            # The diameter cannot be evaluated, so neither can the aliases
+            continue
         k = frozenset(d for d in k if not d.is_NonlinearDerived)
 
         mapper.setdefault(k, []).append(group)
@@ -1283,9 +1287,13 @@ class Group(tuple):
                         # Resort to the fast vector-based comparison machinery
                         # (rather than the slower sympy.simplify)
                         items = [Vector(i) for i in v]
-                        distance, = vmax(*items) - vmin(*items)
+                        try:
+                            distance, = vmax(*items) - vmin(*items)
+                        except TypeError:
+                            # E.g. non-affine index functions such as `Max(x, -x)`
+                            raise ValueError('Non-comparable distances') from e
                         if not is_integer(distance):
-                            raise ValueError('Distrance is not an integer') from e
+                            raise ValueError('Distance is not an integer') from e
                 ret[d] = max(ret[d], distance)
 
         return ret

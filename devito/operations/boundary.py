@@ -11,7 +11,7 @@ equations of an Operator says what its field obeys on the slabs, and
 import numpy as np
 
 from devito.finite_differences.elementary import Max, Min, sign
-from devito.symbolics import retrieve_derivatives, retrieve_functions
+from devito.symbolics import retrieve_derivatives, retrieve_functions, uxreplace
 from devito.tools import frozendict
 from devito.types import Function
 
@@ -42,6 +42,11 @@ class Boundary:
     sides : iterable of (Dimension, str), optional
         The (Dimension, 'left' | 'right') sides the Boundary applies to.
         Defaults to every padded side of the Grid.
+    subs : dict, optional
+        Substitutions applied to each equation before the Boundary defines its
+        own from it, e.g. `{epsilon: 0, delta: 0}` to run an isotropic update
+        on the slabs of an anisotropic model. Values may be numbers or
+        expressions; derivatives of terms that vanish are dropped.
 
     Examples
     --------
@@ -57,7 +62,7 @@ class Boundary:
     ...                Dirichlet(u)])
     """
 
-    def __init__(self, field, sides=None):
+    def __init__(self, field, sides=None, subs=None):
         padded = tuple((s.dimension, s.side) for s in field.grid.boundary)
         if not padded:
             raise ValueError(f"{type(self).__name__}: the Grid of `{field.name}` "
@@ -73,6 +78,7 @@ class Boundary:
                                      f"are `{padded}`")
         self.field = field
         self.sides = sides
+        self.subs = frozendict(subs or {})
 
     def __repr__(self):
         kwargs = ', '.join(f'{k}={v}' for k, v in self._repr_kwargs().items())
@@ -82,7 +88,23 @@ class Boundary:
 
     def _repr_kwargs(self):
         """The parameters shown when printing the Boundary, by name."""
-        return {'sides': _format_sides(self.sides)}
+        return {'sides': _format_sides(self.sides), **self._subs_kwargs()}
+
+    def _subs_kwargs(self):
+        """`subs` as a printable parameter, if set."""
+        if not self.subs:
+            return {}
+        subs = ', '.join(f'{getattr(k, "name", k)}: {v}' for k, v in self.subs.items())
+        return {'subs': f'{{{subs}}}'}
+
+    def substitute(self, eq):
+        """
+        `eq` with `subs` applied simultaneously to its right-hand side,
+        derivatives included: those of vanishing terms disappear.
+        """
+        if not self.subs:
+            return eq
+        return eq._rebuild(rhs=uxreplace(eq.rhs, self.subs))
 
     @property
     def grid(self):
@@ -164,10 +186,12 @@ class Sponge(Boundary):
         Strength of the damping per point of depth.
     sides : iterable of (Dimension, str), optional
         The sides to absorb on. Defaults to every padded side of the Grid.
+    subs : dict, optional
+        Substitutions applied to the update first, see `Boundary`.
     """
 
-    def __init__(self, field, damping=0.015, sides=None):
-        super().__init__(field, sides=sides)
+    def __init__(self, field, damping=0.015, sides=None, subs=None):
+        super().__init__(field, sides=sides, subs=subs)
         self.damping = damping
         staggers = sorted({_stagger(c) for c in self.components})
         profiles = {k: self._profile(k, i) for i, k in enumerate(staggers)}
@@ -251,11 +275,13 @@ class FreeSurface(Boundary):
         function, and may name functions other than the field, e.g. the
         other fields of a first order system; only the functions it names
         are mirrored.
+    subs : dict, optional
+        Substitutions applied to the update first, see `Boundary`.
     """
 
-    def __init__(self, field, side=None, parity=-1):
+    def __init__(self, field, side=None, parity=-1, subs=None):
         side = side or (field.grid.dimensions[-1], 'left')
-        super().__init__(field, sides=(side,))
+        super().__init__(field, sides=(side,), subs=subs)
 
         if isinstance(parity, dict):
             parity = frozendict(parity)
@@ -276,7 +302,8 @@ class FreeSurface(Boundary):
     def _repr_kwargs(self):
         side, = self.sides
         parity = ', '.join(f'{f.name}: {p}' for f, p in self.parity.items())
-        return {'side': _format_sides([side])[1:-1], 'parity': f'{{{parity}}}'}
+        return {'side': _format_sides([side])[1:-1], 'parity': f'{{{parity}}}',
+                **self._subs_kwargs()}
 
     def defines(self, eq, region):
         dim = region.dimension

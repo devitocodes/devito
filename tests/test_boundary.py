@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from devito import (
-    NODE, Boundary, Eq, FreeSurface, Function, Grid, Operator, Sponge, TimeFunction,
-    VectorTimeFunction, div, grad, solve
+    NODE, Boundary, Derivative, Eq, FreeSurface, Function, Grid, Operator, Sponge,
+    TimeFunction, VectorTimeFunction, div, grad, solve
 )
 from devito.passes.equations import lower_boundary
 
@@ -212,6 +212,84 @@ class TestLowering:
         assert str(Dirichlet(u)) == \
             'Dirichlet(u, sides=[x left, x right, y left, y right])'
         assert repr([Dirichlet(u)]) == f'[{Dirichlet(u)}]'
+        eps = Function(name='eps', grid=grid)
+        assert str(Sponge(u, subs={eps: 0})) == \
+            'Sponge(u, damping=0.015, sides=[x left, x right, y left, y right], ' \
+            'subs={eps: 0})'
+        assert str(FreeSurface(u, subs={eps: 0})) == \
+            'FreeSurface(u, side=y left, parity={u: -1}, subs={eps: 0})'
+
+    def test_subs(self):
+        """
+        `subs` applies to the update before `defines`: derivatives of terms
+        that vanish disappear, and values may be expressions.
+        """
+        class Identity(Boundary):
+
+            def defines(self, eq, region):
+                return [eq._rebuild(subdomain=region)]
+
+        grid = Grid(shape=(11, 11), padding=2)
+        x, y = grid.dimensions
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        eps = Function(name='eps', grid=grid, space_order=4)
+        delta = Function(name='delta', grid=grid, space_order=4)
+        rhs = ((1 + 2*eps) * u.dx2 + Derivative(eps * u.dy, y)
+               + (delta * u).dx2 + u.dy2)
+        eq = Eq(u.forward, rhs, subdomain=grid.physical)
+
+        out = lower_boundary([eq, Identity(u, subs={eps: 0, delta: 0})])
+        assert out[0] is eq
+        # No `Derivative(0, y)` left over
+        assert all(e.rhs == u.dx2 + u.dy2 for e in out[1:])
+        assert all(e.subdomain is r
+                   for e, r in zip(out[1:], grid.boundary, strict=True))
+
+        out = lower_boundary([eq, Identity(u, subs={eps: 0, delta: 2*eps + 1})])
+        for e in out[1:]:
+            assert e.rhs == u.dx2 + ((2*eps + 1) * u).dx2 + u.dy2
+
+        # Composed, each Boundary applies its own substitutions
+        out = lower_boundary([eq, Identity(u, subs={eps: 0}),
+                              Identity(u, subs={delta: 0})])
+        assert all(e.rhs == u.dx2 + u.dy2 for e in out[1:])
+
+    def test_subs_vector(self):
+        grid = Grid(shape=(11, 11), padding=2)
+        v = VectorTimeFunction(name='v', grid=grid, space_order=4)
+        p = TimeFunction(name='p', grid=grid, space_order=4, staggered=NODE)
+        eps = Function(name='eps', grid=grid, space_order=4)
+        eq = Eq(v.forward, v + grad((1 + eps) * p), subdomain=grid.physical)
+        out = lower_boundary([eq, Dirichlet(v, subs={eps: 0})])
+        assert len(out) == 1 + len(grid.boundary)
+        out = lower_boundary([eq, Sponge(v, subs={eps: 0})])
+        for e in out[1:]:
+            assert not e.rhs.has(eps)
+
+    @pytest.mark.parametrize('subs', [True, False])
+    def test_subs_run(self, subs):
+        """
+        With an anisotropy only in the padding, substituting it away on the
+        slabs gives the isotropic run exactly.
+        """
+        def run(anisotropic, subs):
+            grid = Grid(shape=(31, 31), extent=(30., 30.), padding=8)
+            eps = Function(name='eps', grid=grid, space_order=4)
+            eps.data[:] = 0.2
+            eps.data[8:-8, 8:-8] = 0
+            u = TimeFunction(name='u', grid=grid, time_order=2, space_order=4)
+            stretch = 1 + 2*eps if anisotropic else 1
+            pde = u.dt2 - stretch * u.dx2 - u.dy2
+            eq = Eq(u.forward, solve(pde, u.forward), subdomain=grid.physical)
+            u.data[0] = u.data[1] = gaussian(grid.shape, (15, 15), 1)
+            sponge = Sponge(u, subs={eps: 0} if subs else None)
+            Operator([eq, sponge])(time_M=30, dt=0.5)
+            return u.data[0]
+
+        reference = run(False, False)
+        result = run(True, subs)
+        assert np.abs(reference).max() > 0.1
+        assert np.array_equal(result, reference) == subs
 
     def test_custom(self):
         grid = Grid(shape=(11, 11), padding=((1, 2), (3, 0)))
@@ -401,6 +479,30 @@ class TestFreeSurface:
 
         assert np.abs(reference).max() > 0.1
         assert np.allclose(result, reference, atol=1e-6, rtol=0)
+
+    def test_mirrored_coefficient(self):
+        """
+        A coefficient mirrored with the field inside the derivatives, as in an
+        adjoint update, compiles with CIRE and matches the unoptimized run.
+        """
+        grid = Grid(shape=(31, 31), extent=(30., 30.), padding=((0, 0), (4, 0)),
+                    dtype=np.float64)
+        b = Function(name='b', grid=grid, space_order=8)
+        v = TimeFunction(name='v', grid=grid, time_order=2, space_order=8)
+        b.data[:] = 1 + np.random.default_rng(0).random(grid.shape)
+        s = grid.stepping_dim.spacing
+        eqs = [Eq(v.backward, 2*v - v.forward + (s**2 * b * v).laplace,
+                  subdomain=grid.physical),
+               FreeSurface(v, parity={v: -1, b: 1})]
+
+        results = []
+        for opt in ('advanced', 'noop'):
+            v.data[:] = gaussian(grid.shape, (15, 8), -1)
+            Operator(eqs, opt=opt)(time_m=1, time_M=30, dt=0.3)
+            results.append(v.data.copy())
+
+        assert np.abs(results[1]).max() > 0.1
+        assert np.allclose(*results, atol=1e-12, rtol=0)
 
     def test_with_sponge(self):
         """
