@@ -817,7 +817,9 @@ class AbstractFunction(sympy.Function, Basic, Pickable, Evaluable):
     __hash__ = sympy.Function.__hash__
 
     def _hashable_content(self):
-        return super()._hashable_content() + (id(self.function), self.indices)
+        function = self.function
+        # Use root identity as the final comparison tie-breaker
+        return super()._hashable_content() + (function.name, self.indices, id(function))
 
     @sympy.cacheit
     def sort_key(self, order=None):
@@ -1787,6 +1789,9 @@ class IndexedBase(sympy.IndexedBase, Basic, Pickable):
 
     __rargs__ = ('label', 'shape')
     __rkwargs__ = ('function',)
+
+    # Recreate process-local ctypes classes from the Function's dtype
+    __rignored__ = ('_C_ctype',)
 
     def __new__(cls, label, shape, function=None):
         # Make sure `label` is a devito.Symbol, not a sympy.Symbol

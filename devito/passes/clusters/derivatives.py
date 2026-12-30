@@ -9,7 +9,7 @@ from devito.passes.clusters.fusion import fuse
 from devito.symbolics import (
     BasicWrapperMixin, ListInitializer, reuse_if_untouched, search, uxreplace
 )
-from devito.tools import dtype_len, extract_dtype, infer_dtype, timed_pass
+from devito.tools import dtype_len, extract_dtype, timed_pass
 from devito.types import Eq, Inc, Indexed, Symbol, Temp
 
 __all__ = ['lower_index_derivatives']
@@ -51,9 +51,12 @@ def _lower_index_derivatives(clusters, **kwargs):
     for c in clusters:
         exprs = []
         for e in c.exprs:
-            # Optimization 1: if the LHS is already a Symbol, then surely it's
-            # usable as a temporary for one of the IndexDerivatives inside `e`
-            reusable = {e.lhs} if e.lhs.is_Symbol and e.operation is None else set()
+            # Reuse a mutable output only for a bare derivative. In r = u.dx + 1
+            # the addition would overwrite a derivative that CDE may share.
+            reusable = set()
+            if (isinstance(e.rhs, IndexDerivative) and e.lhs.is_Symbol
+                    and e.operation is None and not e.lhs.is_const):
+                reusable.add(e.lhs)
 
             expr, v = _core(e, c, c.ispace, weights, reusable, mapper, **kwargs)
 
@@ -61,15 +64,8 @@ def _lower_index_derivatives(clusters, **kwargs):
                 dump(exprs, c)
                 processed.extend(v)
 
-            if e.lhs is expr.rhs:
-                # Optimization 2: `e` is of the form
-                # `r = IndexDerivative(...)`
-                # Rather than say
-                # `r = foo(IndexDerivative(...))`
-                # Since `r` is reusable (Optimization 1), we now have `r = r`,
-                # which can safely be discarded
-                pass
-            else:
+            # Reusing the output as the accumulator leaves a redundant r = r
+            if e.lhs is not expr.rhs:
                 exprs.append(expr)
 
         dump(exprs, c)
@@ -106,19 +102,19 @@ def _(expr, c, ispace, weights, reusables, mapper, **kwargs):
     if not isinstance(expr.function, Weights):
         return expr, []
 
-    # Lower or reuse a previously lowered Weights array
     sregistry = kwargs['sregistry']
     subs_user = kwargs['subs']
 
+    # FP16 and FP32 derivatives can both use (-1/h_x, 1/h_x). Keying on
+    # values alone would let the first derivative choose the dtype for both.
     w0 = expr.function
-    k = tuple(w0.weights)
+    key = (w0.dtype, w0.weights)
     try:
-        w = weights[k]
+        w = weights[key]
     except KeyError:
         name = sregistry.make_name(prefix='w')
-        dtype = infer_dtype([w0.dtype, c.dtype])  # At least np.float32
-        initvalue = tuple(i.subs(subs_user) for i in k)
-        w = weights[k] = w0._rebuild(name=name, dtype=dtype, initvalue=initvalue)
+        initvalue = tuple(i.subs(subs_user) for i in w0.weights)
+        w = weights[key] = w0._rebuild(name=name, initvalue=initvalue)
 
     rebuilt = expr._subs(w0.indexed, w.indexed)
 

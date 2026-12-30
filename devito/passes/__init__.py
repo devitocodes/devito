@@ -1,8 +1,9 @@
 # The following functions may be used by passes at any layer of abstraction
 
 from devito.logger import warning
-from devito.types.dense import TimeFunction
+from devito.passes.base import *  # noqa
 from devito.tools import as_tuple, is_integer
+from devito.types.dense import TimeFunction
 
 
 def is_on_device(obj, gpu_fit):

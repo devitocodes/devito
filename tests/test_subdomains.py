@@ -6,14 +6,16 @@ from sympy import sin, tan
 
 from conftest import assert_structure, opts_tiling
 from devito import (
-    Border, Buffer, ConditionalDimension, Constant, Derivative, Eq, Function, Grid, Lt,
-    Operator, SparseFunction, SparseTimeFunction, SubDimension, SubDomain, SubDomainSet,
-    TensorFunction, TimeFunction, VectorFunction, solve, switchconfig
+    Border, Buffer, ConditionalDimension, Constant, Derivative, Eq, Function, Grid, Inc,
+    Lt, Operator, SparseFunction, SparseTimeFunction, SubDimension, SubDomain,
+    SubDomainSet, TensorFunction, TimeFunction, VectorFunction, solve, switchconfig
 )
 from devito.exceptions import InvalidArgument
 from devito.ir import (
-    Expression, FindNodes, FindSymbols, Iteration, SymbolRegistry, retrieve_iteration_tree
+    Expression, FindNodes, FindSymbols, FindWithin, Iteration, SymbolRegistry,
+    retrieve_iteration_tree
 )
+from devito.mpi.routines import HaloUpdateCall
 from devito.tools import timed_region
 
 
@@ -350,6 +352,175 @@ class TestSubDomains:
 class TestSubDomainScheduling:
     """Tests scheduling across different SubDomains."""
 
+    @pytest.mark.parametrize('order', [
+        (0, 1, 2, 3, 4, 5),
+        (3, 4, 5, 0, 1, 2),
+        (0, 3, 1, 4, 2, 5),
+        (0, 1, 2, 5, 4, 3),
+    ], ids=['v-first', 'w-first', 'region-major', 'opposite'])
+    def test_topofusion_per_region(self, order):
+        """Fuse both field updates into one loop nest per separated region."""
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(16, 16), extent=(15., 15.))
+        regions = [Region(spec, None, grid=grid)
+                   for spec in [('middle', 4, 4), ('left', 4), ('right', 4)]]
+        v, w = [TimeFunction(name=i, grid=grid, space_order=2) for i in 'vw']
+        p = Function(name='p', grid=grid, space_order=2)
+        eqs = [Eq(f.forward, f + deriv, subdomain=r)
+               for f, deriv in ((v, p.dx), (w, p.dy)) for r in regions]
+        op = Operator([eqs[i] for i in order], name='region_fusion',
+                      opt=('advanced', {'openmp': False}))
+
+        trees = retrieve_iteration_tree(op)
+        assert len(trees) == len(regions)
+        for tree in trees:
+            writes = {e.write for e in FindNodes(Expression).visit(tree.inner)}
+            assert {v, w} <= writes
+
+        x, y = np.indices(p.data_with_halo.shape, dtype=grid.dtype)
+        p.data_with_halo[:] = x + 2*y
+        op.apply(time_M=1)
+        assert np.all(v.data[0] == 2)
+        assert np.all(w.data[0] == 4)
+
+    @pytest.fixture
+    def slab_operator(self):
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(32, 32), extent=(31., 31.))
+        slab = Region(('left', 16), None, grid=grid)
+        core = Region(('middle', 16, 4), ('middle', 4, 4), grid=grid)
+        v, w = [Function(name=i, grid=grid, space_order=4) for i in 'vw']
+        p = TimeFunction(name='p', grid=grid, space_order=4, time_order=2)
+        phi = TimeFunction(name='phi', grid=slab, space_order=4)
+        eqs = [Eq(v, p, subdomain=slab),
+               Eq(p.forward, 2*p - p.backward + v.dx, subdomain=core),
+               Eq(phi, phi + w.dy, subdomain=slab)]
+        opts = {'openmp': False, 'dist-drop-unwritten': False}
+        return Operator(eqs, opt=('advanced', opts)), v, w, p, phi
+
+    _slab_modes = [pytest.param(None, id='serial'),
+                   pytest.param(4, marks=pytest.mark.parallel, id='basic')]
+
+    @pytest.mark.parametrize('mode', _slab_modes)
+    def test_independent_slab_fusion(self, mode, slab_operator):
+        """Fuse v and phi on the slab before updating p in the core."""
+        op, v, _, p, phi = slab_operator
+        slab, core = retrieve_iteration_tree(op, mode='superset')
+        assert {e.write for e in FindNodes(Expression).visit(slab.inner)} == {v, phi}
+        assert {e.write for e in FindNodes(Expression).visit(core.inner)} == {p}
+
+    @pytest.mark.parallel(mode=4)
+    def test_independent_slab_halos(self, mode, slab_operator):
+        """Exchange w before the slab and the newly written v before the core."""
+        op, v, w, _, phi = slab_operator
+        hw, hv = FindNodes(HaloUpdateCall).visit(op)
+        assert (hw.arguments[0], hv.arguments[0]) == (w, v)
+        slab = FindWithin(Expression, hw, hv).visit(op)
+        assert {e.write for e in slab} == {v, phi}
+
+    @pytest.mark.parametrize('mode', _slab_modes)
+    def test_slab_halo_values(self, mode, slab_operator):
+        """Check both derivatives across the rank boundaries."""
+        op, _, w, p, phi = slab_operator
+        p.data[:] = 12
+        np.asarray(w.data)[:] = w.grid.distributor.glb_numb[1]
+        op.apply(time_m=1, time_M=1)
+
+        # w = y has unit slope. The step in v adds -7 and 1 to the first two core rows.
+        assert np.allclose(phi.data[1, :, 2:-2], 1)
+        assert np.allclose(p.data[2, 16:17, 4:-4], 5)
+        assert np.allclose(p.data[2, 17:18, 4:-4], 13)
+
+    @pytest.mark.parametrize('mode', _slab_modes)
+    def test_defer_slab_producer(self, mode):
+        """Keep w ready until it can share the slab loop with phi."""
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(32, 32), extent=(31., 31.), dtype=np.float64)
+        slab = Region(('right', 8), None, grid=grid)
+        core = Region(('middle', 8, 8), ('middle', 8, 8), grid=grid)
+        v, w = [Function(name=n, grid=grid, space_order=4) for n in ('v', 'w')]
+        p, phi = [TimeFunction(name=n, grid=grid, space_order=4) for n in ('p', 'phi')]
+        eqs = [Eq(w, p.dy, subdomain=slab),
+               Eq(v, p.dx, subdomain=core),
+               Eq(phi, phi + v.dy, subdomain=slab),
+               Eq(p.forward, w.dy + phi, subdomain=slab)]
+        op = Operator(eqs, name='defer_slab_producer',
+                      opt=('advanced', {'openmp': False}))
+
+        trees = retrieve_iteration_tree(op, mode='superset')
+        assert [{e.write for e in FindNodes(Expression).visit(t.inner)}
+                for t in trees] == [{v}, {w, phi}, {p}]
+
+        # Away from the y boundaries, w = 2*y and phi = 1, so p.forward = 3
+        y = grid.distributor.glb_numb[1]
+        np.asarray(p.data)[0] = y**2
+        np.asarray(v.data)[:] = y
+        op.apply(time_M=0)
+        assert np.allclose(p.data[1, -8:, 4:-4], 3)
+
+    @pytest.mark.parametrize('so, nloops', [(4, 2), (16, 3)])
+    def test_slab_stencil_fusion(self, so, nloops):
+        """Keep the slab updates together when CIRE extracts the stencil argument."""
+        class Region(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(48, 48), extent=(47., 47.), dtype=np.float64)
+        slab = Region(('right', 10), None, grid=grid)
+        core = Region(('middle', 10, 10), ('middle', 10, 10), grid=grid)
+        a, v, w = [Function(name=i, grid=grid, space_order=so) for i in 'avw']
+        p, phi = [TimeFunction(name=i, grid=grid, space_order=so) for i in ('p', 'phi')]
+        eqs = [Eq(w, p, subdomain=slab),
+               Eq(v, p.dx, subdomain=core),
+               Eq(phi, (a*v).dy, subdomain=slab),
+               Eq(p.forward, 1, subdomain=slab)]
+        op = Operator(eqs, name='slab_stencil_fusion',
+                      opt=('advanced', {'openmp': False}))
+
+        trees = [t for t in retrieve_iteration_tree(op) if t[0].dim.is_Time]
+        writes = [set(FindSymbols('writes').visit(t.inner)) for t in trees]
+        assert len(writes) == nloops
+        assert writes[0] == {v}
+        assert writes[-1] == {w, phi, p}
+
+        a.data[:] = 2
+        v.data[:] = np.arange(grid.shape[1])
+        p.data[0] = 3
+        op(time_M=0)
+        assert np.all(w.data[-10:] == 3)
+        assert np.all(p.data[1, -10:] == 1)
+        assert np.allclose(phi.data[0, -10:, 8:-8], 2)
+
+    def test_slab_derivative_fusion(self):
+        """Schedule phi first so the two halo=0 increments share a loop nest."""
+        class Slab(ReducedDomain):
+            separated = True
+
+        grid = Grid(shape=(41, 41), extent=(40., 40.))
+        _, y = grid.dimensions
+        slab = Slab(('left', 10), None, grid=grid)
+        a, b, u = [Function(name=i, grid=grid, space_order=4) for i in 'abu']
+        phi = Function(name='phi', grid=slab, space_order=4)
+        eqs = [Inc(a, u.dx(halo=0), subdomain=slab),
+               Eq(phi, phi + u, subdomain=slab),
+               Inc(b, (u + phi).dx(halo=0), subdomain=slab)]
+        op = Operator(eqs, opt=('advanced', {'openmp': False}))
+
+        # Only the field updates loop over y. The stencil masks depend on x alone.
+        first, second = [i for i in FindNodes(Iteration).visit(op) if i.dim is y]
+        assert phi in FindSymbols('writes').visit(first)
+        assert {a, b} <= set(FindSymbols('writes').visit(second))
+
+        u.data[:] = np.arange(grid.shape[0])[:, None]
+        op()
+        assert np.allclose(a.data[2:8], 1)
+        assert np.allclose(b.data, 2*a.data)
+
     def test_topofusion_preserves_fission(self):
         """
         Ensure topofusion does not merge a stencil producer and consumer after
@@ -416,6 +587,27 @@ class TestSubDomainScheduling:
 
         for v, v_ref in states:
             np.testing.assert_allclose(v.data, v_ref.data)
+
+    def test_tiled_temporary_scope(self):
+        """A temporary contracted over x must be consumed in the same x loop."""
+        grid = Grid(shape=(24, 24, 24), extent=(23., 23., 23.), dtype=np.float64)
+        left = ReducedDomain(None, None, ('left', 4), name='left', grid=grid)
+        core = ReducedDomain(None, None, ('middle', 4, 4), name='core', grid=grid)
+        a = Function(name='a', grid=grid, space_order=16)
+        u, v = [TimeFunction(name=i, grid=grid, space_order=16) for i in 'uv']
+
+        eqs = [Eq(u.forward, v.dx, subdomain=left),
+               Eq(u.forward, (a*v).dy, subdomain=core)]
+        opt = ('topofuse', 'blocking', 'cire-sops', 'topofuse', 'openmp',
+               {'min-storage': True, 'openmp': True})
+        op = Operator(eqs, name='tiled_temporary_scope', opt=opt)
+        assert any(i.is_Array and i.ndim == 2 for i in FindSymbols('writes').visit(op))
+
+        # The derivative of (x + 1)*y on each interior plane is x + 1.
+        a.data[:] = np.arange(grid.shape[0])[:, None, None] + 1
+        v.data[0] = np.arange(grid.shape[1])[:, None]
+        op(time_M=0)
+        assert np.allclose(u.data[1, :, 8:-8, 4:-4], a.data[:, 8:-8, 4:-4])
 
 
 class TestMultiSubDomain:
@@ -1298,15 +1490,13 @@ class TestRenaming:
 class ReducedDomain(SubDomain):
     name = 'reduced'
 
-    def __init__(self, x_param, y_param, **kwargs):
-        self._x_param = x_param
-        self._y_param = y_param
+    def __init__(self, *specs, **kwargs):
+        self.specs = specs
         super().__init__(**kwargs)
 
     def define(self, dimensions):
-        x, y = dimensions
-        return {x: self._x_param if self._x_param is not None else x,
-                y: self._y_param if self._y_param is not None else y}
+        return {d: d if spec is None else spec
+                for d, spec in zip(dimensions, self.specs, strict=True)}
 
 
 class TestSubDomainFunctions:

@@ -581,6 +581,19 @@ def test_cache_blocking_reuse_blk_dims():
 
 class TestNodeParallelism:
 
+    def test_denormals_before_parallel_region(self):
+        grid = Grid(shape=(16, 16, 16))
+        u = TimeFunction(name='u', grid=grid, space_order=8)
+
+        op = Operator(Eq(u.forward, u.dx.dx), platform='intel64', language='openmp',
+                      opt=('advanced', {'cire-mingain': 0}))
+
+        # The first parallel region allocates per-thread CIRE temporaries
+        before, after = str(op.body).split('#pragma omp parallel', 1)
+        assert 'posix_memalign' in after
+        assert '_MM_SET_DENORMALS_ZERO_MODE' in before
+        assert '_MM_SET_FLUSH_ZERO_MODE' in before
+
     def test_nthreads_generation(self):
         grid = Grid(shape=(10, 10))
 

@@ -13,7 +13,7 @@ from devito.ir.support import (
 )
 from devito.mpi.halo_scheme import HaloScheme, HaloTouch
 from devito.mpi.reduction_scheme import DistReduce
-from devito.symbolics import estimate_cost, uxreplace
+from devito.symbolics import estimate_cost, retrieve_accesses, uxreplace
 from devito.tools import (
     CacheInstances, as_mapper, as_tuple, cached_hash, filter_ordered, flatten, infer_dtype
 )
@@ -167,8 +167,7 @@ class EqBlock(CacheInstances):
     @cached_property
     def sync_scope(self):
         """
-        The Scope of `self` augmented with the accesses of its syncs, for
-        scheduling only: no access to the target of a wait floats above it.
+        The Scope used for scheduling, including accesses in guards and syncs.
         """
         reads, writes = extract_accesses(self)
         return Scope(self.exprs, reads=reads, writes=writes)
@@ -710,8 +709,7 @@ class ClusterGroup(tuple):
     @cached_property
     def sync_scope(self):
         """
-        The Scope of `self` augmented with the accesses of its syncs, for
-        scheduling only: no access to the target of a wait floats above it.
+        The Scope used for scheduling, including accesses in guards and syncs.
         """
         reads, writes = extract_accesses(self)
         return Scope(exprs=self.exprs, reads=reads, writes=writes)
@@ -793,19 +791,28 @@ class ClusterGroup(tuple):
 
 def extract_accesses(cluster):
     """
-    The accesses performed by `cluster` on top of those of its expressions,
-    e.g. due to its synchronization operations. A wait, e.g. for a prefetch to
-    complete, is an index-free write of its target, so that no access to the
-    target may float above it upon topological sorting.
+    The accesses in guards and syncs outside the cluster expressions.
 
-    Return the reads and writes as mappers from Functions to TimedAccesses, to
-    be fed to a Scope.
+    Examples
+    --------
+    * A guard such as `q > 0` reads `q` before its guarded expressions.
+    * A wait for a prefetch is an index-free write of its target, so no access
+      to the target may float above it upon topological sorting.
+
+    Returns
+    -------
+    tuple of dict
+        The reads and writes as mappers from Functions to TimedAccesses.
     """
-    accesses = [TimedAccess(s.target.indexed, 'W', 0, cluster.ispace)
-                for s in flatten(cluster.syncs.values()) if isinstance(s, WaitLock)]
+    reads = [TimedAccess(i, 'R', -1, c.ispace) for c in as_tuple(cluster)
+             for guard in c.guards.values()
+             for i in retrieve_accesses(guard, mode='unique', deep=True)]
 
-    return (as_mapper([a for a in accesses if a.is_read], key=lambda i: i.function),
-            as_mapper([a for a in accesses if a.is_write], key=lambda i: i.function))
+    writes = [TimedAccess(s.target.indexed, 'W', 0, cluster.ispace)
+              for s in flatten(cluster.syncs.values()) if isinstance(s, WaitLock)]
+
+    return (as_mapper(reads, key=lambda i: i.function),
+            as_mapper(writes, key=lambda i: i.function))
 
 
 def reduce_properties(clusters):

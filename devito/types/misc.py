@@ -201,15 +201,33 @@ class Hyperplane(tuple):
 
 class Pointer(LocalObject, sympy.Expr):
 
-    __rkwargs__ = LocalObject.__rkwargs__ + ('dtype',)
+    """
+    A LocalObject that can be used within arbitrary expressions.
 
-    def __init__(self, *args, dtype=c_void_p, **kwargs):
+    As in a Cast, any `stars` are printed after the `dtype`.
+
+    Examples
+    --------
+    `Pointer(name='p', dtype=np.float32, stars='**')` declares `float** p`.
+    """
+
+    __rkwargs__ = LocalObject.__rkwargs__ + ('dtype', 'stars')
+
+    def __init__(self, *args, dtype=c_void_p, stars=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._dtype = dtype
+        self._stars = stars or ''
+
+    def _hashable_content(self):
+        return super()._hashable_content() + (self.stars,)
 
     @property
     def dtype(self):
         return self._dtype
+
+    @property
+    def stars(self):
+        return self._stars
 
 
 class Indirection(Symbol):

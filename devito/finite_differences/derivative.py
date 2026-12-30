@@ -613,18 +613,23 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
     def _eval_fd(self, expr, **kwargs):
         """
         Evaluate the finite-difference approximation of the Derivative.
-        Evaluation is carried out via the following three steps:
 
-        - 1: Interpolate non-derivative shifts.
-             E.g u[x, y].dx(x0={y: y + h_y/2}) requires to interpolate `u` in `y`
-        - 2: Evaluate derivatives within the expression. For example given
-            `f.dx * g`, `f.dx` will be evaluated first.
-        - 3: Evaluate the finite difference for the (new) expression.
-             This in turn is a two-step procedure, for Functions that may
-             may need to be evaluated at a different point due to e.g. a
-             shited derivative.
-        - 4: Apply substitutions.
+        1. Interpolate along any shifted dimensions outside the derivative,
+           e.g. along `y` in `u.dx(x0={y: y + h_y/2})`.
+        2. Evaluate nested derivatives, e.g. `f.dx` in `f.dx * g`.
+        3. Evaluate the finite difference of the resulting expression in
+           two steps. First, construct the stencil at the requested origin.
+           Then re-evaluate the Functions at the stencil points. A shifted
+           derivative may place a Function between its grid points, in
+           which case it must be interpolated.
+        4. Apply deferred substitutions.
         """
+        # Standalone evaluation, e.g. `u.dx.evaluate`, has no Operator options,
+        # so we use reasonable defaults
+        expand = kwargs.get('expand', True)
+        arithm_mode = kwargs.get('arithm_mode', 'default')
+        spacing_map = kwargs.get('spacing_map')
+
         # Differentiation is linear, and a sum of terms at different staggered
         # locations must use it: `Add` reports its first argument's location,
         # so `x0` would shift the other terms off the point they sat at.
@@ -651,10 +656,6 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
         with suppress(AttributeError):
             expr = expr._evaluate(**kwargs)
 
-        # If True, the derivative will be fully expanded as a sum of products,
-        # otherwise an IndexSum will returned
-        expand = kwargs.get('expand', True)
-
         # With halo=0, `expr` is treated as zero outside the equation's SubDomain
         subdomain = self.subdomain
         if subdomain is not None and (subdomain.is_MultiSubDomain or
@@ -674,14 +675,16 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
             res = cross_derivative(expr, self.dims, self.fd_order, self.deriv_order,
                                    matvec=self.transpose, x0=x0_deriv, expand=expand,
                                    side=self.side, weights=self.weights,
-                                   subdomain=subdomain)
+                                   subdomain=subdomain, arithm_mode=arithm_mode,
+                                   spacing_map=spacing_map)
         else:
             assert self.method == 'FD'
             res = generic_derivative(expr, self.dims[0], self.fd_order[0],
                                      self.deriv_order[0], weights=self.weights,
                                      side=self.side, matvec=self.transpose,
                                      x0=self.x0, expand=expand,
-                                     subdomain=subdomain)
+                                     subdomain=subdomain, arithm_mode=arithm_mode,
+                                     spacing_map=spacing_map)
 
         # Step 4: Apply substitutions
         for e in self._ppsubs:

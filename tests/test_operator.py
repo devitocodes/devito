@@ -22,7 +22,9 @@ from devito import (  # noqa
     TensorFunction, TensorTimeFunction, TimeFunction, VectorFunction, VectorTimeFunction,
     configuration, dimensions, div, error, exp, grad, sin, switchconfig
 )
+from devito.arch import compiler_registry
 from devito.arch.archinfo import Device
+from devito.arch.compiler import GNUCompiler
 from devito.exceptions import InvalidOperator
 from devito.finite_differences.differentiable import diff2sympy
 from devito.ir.clusters import Cluster
@@ -42,6 +44,17 @@ from devito.types import (
     Symbol
 )
 from devito.warnings import DevitoWarning
+
+
+class AbiCompiler(GNUCompiler):
+
+    """Model a compiler upgrade at the same executable path."""
+
+    def get_version(self):
+        return 'test compiler build'
+
+
+compiler_registry['abi-test'] = AbiCompiler
 
 
 def dimify(dimensions):
@@ -149,6 +162,24 @@ class TestOperatorSetup:
                 Operator(Eq(u, u + 1),
                          opt=('advanced', {'buf-async-degree': async_degree}))
 
+        for mode in (False, 'float16'):
+            with pytest.raises(InvalidOperator, match='arithm-mode.*default.*fp16'):
+                Operator(Eq(u, u + 1), sym_opt={'arithm-mode': mode})
+
+    @pytest.mark.parametrize('mode', ['default', 'fp16'])
+    def test_arithmetic_mode(self, mode):
+        grid = Grid(shape=(4, 4))
+
+        f = Function(name='f', grid=grid, dtype=np.float16)
+
+        eq = Eq(f, f + 1)
+
+        options = {'arithm-mode': mode}
+        op = Operator(eq, sym_opt=options)
+
+        assert op._sym_options['arithm-mode'] == mode
+        assert options == {'arithm-mode': mode}
+
     def test_compiler_uniqueness(self):
         grid = Grid(shape=(3, 3, 3))
 
@@ -200,6 +231,21 @@ class TestOperatorSetup:
         assert str(op0) == str(op1) == str(op2)
         assert op0._soname != op1._soname
         assert op1._soname == op2._soname
+
+    def test_jit_compiler_abi(self):
+        """The JIT key includes the ABI even when source and flags match."""
+        grid = Grid(shape=(4, 4))
+
+        f = Function(name='f', grid=grid)
+
+        eq = Eq(f, f + 1)
+
+        first, second = [Operator(eq, platform='cpu64', language='C', compiler=name)
+                         for name in ('gcc', 'abi-test')]
+
+        assert str(first.ccode) == str(second.ccode)
+        assert first._compiler._signature_items() == second._compiler._signature_items()
+        assert first._soname != second._soname
 
     @pytest.mark.parametrize('name', ['r0', 'r1'])
     def test_generated_names_avoid_inputs(self, name):
@@ -2206,6 +2252,30 @@ class TestLoopScheduling:
         op2 = Operator(eqns2, opt=('advanced', {'openmp': True}))
         assert_structure(op2, ['t,x,y,z', 't', 't,z'], 't,x,y,z,z')
 
+    @pytest.mark.parametrize('order', [(0, 1, 2), (0, 2, 1), (1, 0, 2)])
+    @pytest.mark.parametrize('stencil_on_input', [True, False])
+    def test_topofuse_halotouch(self, order, stencil_on_input):
+        """Fuse both updates reading p in one time loop, ahead of the f0 consumer."""
+        grid = Grid(shape=(16, 16))
+        p = TimeFunction(name='p', grid=grid, space_order=2)
+        f0, f1, f2 = [Function(name=f'f{i}', grid=grid, space_order=2)
+                      for i in range(3)]
+
+        if stencil_on_input:
+            independent, dependent = Eq(f2, p.dx), Eq(f1, f0)
+        else:
+            independent, dependent = Eq(f1, p), Eq(f2, f0.dx)
+        eqs = (Eq(f0, p), independent, dependent)
+        op = Operator([eqs[i] for i in order])
+
+        first, second = retrieve_iteration_tree(op)
+        assert first.dimensions == [grid.time_dim, *grid.dimensions]
+        assert second.dimensions == list(grid.dimensions)
+        assert {e.write for e in FindNodes(Expression).visit(first.inner)} == \
+            {f0, independent.lhs}
+        assert [e.write for e in FindNodes(Expression).visit(second.inner)] == \
+            [dependent.lhs]
+
     def test_array_shared_w_topofuse(self):
         grid = Grid(shape=(4, 4))
         x, y = grid.dimensions
@@ -2245,6 +2315,17 @@ class TestLoopScheduling:
         op = Operator(eqns)
 
         assert_structure(op, ['r,i', 'r'], 'r,i')
+
+    def test_topofuse_loop_setup(self):
+        """Compute s[x] before opening the y loop shared by a and b."""
+        grid = Grid(shape=(8, 8))
+        x, y = grid.dimensions
+        a, b, f = [Function(name=n, grid=grid) for n in 'abf']
+        s, c = [Function(name=n, dimensions=(x,), shape=grid.shape[:1]) for n in 'sc']
+
+        eqs = [Eq(a, f + 1), Eq(s, f[x, 0]), Eq(b, f + s), Eq(c, a[x, 0])]
+        op = Operator(eqs, opt=('advanced', {'openmp': False}))
+        assert len([i for i in FindNodes(Iteration).visit(op) if i.dim is y]) == 1
 
     def test_topofuse_preserves_nonadjacent_fission(self):
         """
@@ -2408,6 +2489,18 @@ class TestLoopScheduling:
         op = Operator(eq)
 
         assert_structure(op, ['t,x,y', 't', 't,x,y'], 't,x,y,x,y')
+
+    def test_topofuse_weak_keys(self):
+        """Different shared-read preferences must not suppress topological sorting."""
+        grid = Grid(shape=(4, 4))
+        a, b, p, q = [Function(name=n, grid=grid, space_order=0) for n in 'abpq']
+        shared = Array(name='shared', dimensions=grid.dimensions, scope='shared')
+        r0, r1 = [Symbol(name=n) for n in ('r0', 'r1')]
+        equations = [Eq(r0, 2*a), Eq(p, r0*shared),
+                     Eq(r1, 3*b), Eq(q, r1*shared)]
+        op = Operator(equations, opt=('topofuse', {'openmp': False}))
+        writes = [e.expr.lhs for e in FindNodes(Expression).visit(op)]
+        assert writes == [r0, r1, p.indexify(), q.indexify()]
 
 
 class TestInternals:
