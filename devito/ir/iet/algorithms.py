@@ -1,4 +1,5 @@
 from collections import OrderedDict
+from functools import singledispatch
 
 from devito.ir.iet import (
     Conditional, Expression, ExpressionBundle, HaloSpot, Increment, Iteration, List,
@@ -7,7 +8,7 @@ from devito.ir.iet import (
 from devito.ir.support import GuardCaseSwitch, GuardSwitch
 from devito.tools import as_mapper, timed_pass
 
-__all__ = ['iet_build']
+__all__ = ['iet_build', 'iet_build_virtual']
 
 
 @timed_pass(name='build')
@@ -41,7 +42,7 @@ def iet_build(stree):
 
         elif i.is_Iteration:
             if i.dim.is_Virtual:
-                body = List(body=queues.pop(i))
+                body = iet_build_virtual(i.dim, queues.pop(i))
             else:
                 body = Iteration(queues.pop(i), i.dim, i.limits,
                                  direction=i.direction, properties=i.properties,
@@ -63,6 +64,17 @@ def iet_build(stree):
         queues.setdefault(i.parent, []).append(body)
 
     raise AssertionError('This function did not return')
+
+
+@singledispatch
+def iet_build_virtual(dim, body):
+    """
+    Lower a virtual iteration without emitting a loop.
+
+    A pass can register a VirtualDimension subclass to preserve the region
+    as a specific List subclass for subsequent IET transformations.
+    """
+    return List(body=body)
 
 
 def _unpack_switch_case(bundle):

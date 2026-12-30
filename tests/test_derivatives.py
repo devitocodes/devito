@@ -15,9 +15,11 @@ from devito.finite_differences.differentiable import (
 )
 from devito.finite_differences.finite_difference import _PRECISION
 from devito.ir import Cluster, SymbolRegistry
-from devito.passes.clusters.derivatives import _lower_index_derivatives
+from devito.passes.clusters.derivatives import (
+    _lower_index_derivatives, lower_index_derivatives
+)
 from devito.symbolics import DefFunction, ListInitializer, indexify, retrieve_indexed
-from devito.tools import dtypes_vector_mapper
+from devito.tools import dtypes_vector_mapper, timed_region
 from devito.types import Array, Temp
 from devito.types.dimension import StencilDimension
 from devito.types.grid import DerivedSubDomain
@@ -1227,6 +1229,42 @@ class TestTwoStageEvaluation:
         assert init.rhs == expected
         assert increment.lhs == init.lhs
         assert (init.lhs == out) == reuse
+
+    def test_index_derivative_const_output(self):
+        grid = Grid((10,))
+        x, = grid.dimensions
+        i = StencilDimension('i', 0, 2)
+        v = Temp(name='v', dtype=np.float32)
+        out = Temp(name='out', dtype=np.float32, is_const=True)
+        w = Weights(name='w', dimensions=i, initvalue=[-1., 0., 1.])
+        ideriv = IndexDerivative(w[i]*v, {x: i})
+
+        # A scalar CIRE alias is initialized once, after the reduction.
+        clusters, _, _ = _lower_index_derivatives(
+            [Cluster(Eq(out, ideriv))], sregistry=SymbolRegistry(), subs={}
+        )
+        init, increment, assign = (c.exprs[0] for c in clusters)
+        assert not init.lhs.is_const
+        assert init.lhs == increment.lhs == assign.rhs
+        assert assign.lhs == out
+
+    def test_index_derivative_shared_accumulator(self):
+        grid = Grid((10,))
+        x, = grid.dimensions
+        i = StencilDimension('i', 0, 2)
+        v, p, q = [Temp(name=n, dtype=np.float32) for n in 'vpq']
+        w = Weights(name='w', dimensions=i, initvalue=[-1., 0., 1.])
+        ideriv = IndexDerivative(w[i]*v, {x: i})
+
+        # Share the reduction and keep both computations of the final values
+        cluster = Cluster([Eq(p, ideriv + 1), Eq(q, ideriv + 2)])
+        with timed_region('lower'):
+            clusters = lower_index_derivatives([cluster], sregistry=SymbolRegistry(),
+                                               subs={})
+        exprs = [e for c in clusters for e in c.exprs]
+        reduction, = [e.lhs for e in exprs if e.is_Increment]
+        outputs = {e.lhs: e.rhs for e in exprs if e.lhs in (p, q)}
+        assert outputs == {p: reduction + 1, q: reduction + 2}
 
     def test_index_derivative_incompatible_reuse(self):
         grid = Grid((10,))

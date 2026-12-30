@@ -1,6 +1,6 @@
 from collections import defaultdict
 from contextlib import suppress
-from functools import partial, singledispatch, wraps
+from functools import partial, singledispatch
 
 import numpy as np
 from sympy import Mul
@@ -13,7 +13,7 @@ from devito.ir.iet import (
 from devito.ir.support import SymbolRegistry
 from devito.mpi.distributed import MPINeighborhood
 from devito.mpi.routines import Gather, HaloUpdate, HaloWait, MPIMsg, Scatter
-from devito.passes import needs_transfer
+from devito.passes import Pass, needs_transfer, step
 from devito.symbolics import FieldFromComposite, FieldFromPointer, IndexedPointer, search
 from devito.tools import (
     DAG, as_hashable, as_tuple, filter_ordered, memoized_func, natural_sort_key,
@@ -234,45 +234,30 @@ def _update_args(graph):
     graph.efuncs = efuncs
 
 
-def iet_pass(func=None):
-    """
-    Decorate an IET pass.
-    """
-    if func is None:
-        return iet_pass
+class iet_pass(Pass):
 
-    if isinstance(func, tuple):
-        assert len(func) == 2 and func[0] is iet_visit
-        call = lambda graph: graph.visit
-        func = func[1]
-    else:
-        call = lambda graph: graph.apply
+    """Apply a transformation to each Callable visited by the graph."""
 
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        maybe_timed = timed_pass if timed_pass.is_enabled() else lambda func, name: func
-        try:
-            # If the pass has been disabled, skip it
-            if not kwargs['options'][func.__name__]:
-                return
-        except KeyError:
-            pass
-        try:
-            # Pure function case
-            graph, = args
-            ietfunc = func
-        except ValueError:
-            # Instance method case
-            self, graph = args
-            ietfunc = partial(func, self)
+    method = 'apply'
 
-        return maybe_timed(call(graph), func.__name__)(ietfunc, **kwargs)
+    def __call__(self, *args, **kwargs):
+        if not kwargs.get('options', {}).get(self.name, True):
+            return
 
-    return wrapper
+        *owner, graph = args
+        func = self.callback
+        if owner:
+            func = partial(func, *owner)
+
+        call = getattr(graph, self.method)
+        if timed_pass.is_enabled():
+            call = timed_pass(call, self.name)
+        return call(func, **kwargs)
 
 
-def iet_visit(func):
-    return iet_pass((iet_visit, func))
+class iet_visit(iet_pass):
+
+    method = 'visit'
 
 
 @memoized_func(scope='build')
@@ -457,6 +442,7 @@ def abstract_component_accesses(efuncs):
     return processed
 
 
+@step
 def reuse_efuncs(root, efuncs, sregistry=None):
     """
     Generalise `efuncs` so that syntactically identical Callables may be dropped,
