@@ -1,6 +1,7 @@
 import atexit
 from itertools import product
 import os
+from pathlib import Path
 
 import numpy as np
 
@@ -177,6 +178,14 @@ def profiling_preprocessor(i):
 
 configuration.add('profiling', 'basic', list(profiler_registry),
                   preprocessor=profiling_preprocessor, impacts_jit=False)
+
+configuration.add(
+    'cache-dir',
+    Path(os.environ.get('XDG_CACHE_HOME', Path().home()/'.cache'))/'devito',
+    preprocessor=lambda p: Path(p).absolute(),
+    callback=lambda p: (p.mkdir(parents=True, exist_ok=True), p)[1],
+    impacts_jit=False
+)
 
 # Initialize `configuration`
 init_configuration()

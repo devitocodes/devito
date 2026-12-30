@@ -23,9 +23,9 @@ from devito.exceptions import CompilationError
 from devito.logger import debug, warning
 from devito.parameters import configuration
 from devito.tools import (
-    Signer, as_list, atomic_write, change_directory, filter_ordered, make_tempdir,
-    memoized_func
+    Signer, as_list, atomic_write, change_directory, filter_ordered, memoized_func
 )
+from devito.tools.os_helper import make_cache_dir
 
 __all__ = ['compiler_registry', 'sniff_mpi_distro']
 
@@ -278,12 +278,12 @@ class Compiler(GCCToolchain, Signer):
         return stdout
 
     def get_jit_dir(self):
-        """A deterministic temporary directory for jit-compiled objects."""
-        return make_tempdir('jitcache')
+        """A deterministic cache directory for jit-compiled objects."""
+        return make_cache_dir('jitcache')
 
     def get_codepy_dir(self):
-        """A deterministic temporary directory for the codepy cache."""
-        return make_tempdir('codepy')
+        """A deterministic cache directory for the codepy cache."""
+        return make_cache_dir('codepy')
 
     def load(self, soname):
         """

@@ -4,10 +4,11 @@ import os
 import sys
 from pathlib import Path
 from subprocess import PIPE, Popen, check_output
-from tempfile import gettempdir, mkdtemp
 
 import click
 from advisor_logging import check, log, log_process, progress
+
+from devito.tools.os_helper import make_cache_dir
 
 
 @click.command()
@@ -36,15 +37,10 @@ def run_with_advisor(path, output, name, exec_args):
         if exec_args:
             name = f"{name}_{''.join(exec_args.split())}"
     if output is None:
-        output = Path(gettempdir()).joinpath('devito-profilings')
-        output.mkdir(parents=True, exist_ok=True)
+        output = make_cache_dir(output, prefix='profilings')
     else:
         output = Path(output)
-    if name is None:
-        output = Path(mkdtemp(dir=str(output), prefix=f"{name}-"))
-    else:
-        output = Path(output).joinpath(name)
-        output.mkdir(parents=True, exist_ok=True)
+    output = output/name
 
     # advixe-cl and icx should be available through Intel oneAPI
     # (tested with Intel oneAPI 2025.1)
