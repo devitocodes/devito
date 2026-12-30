@@ -408,11 +408,14 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
         if not subs:
             return self, False
 
-        # Check if trying to replace the whole expression
+        # Check if trying to replace the whole expression. The other
+        # substitutions apply to the replacement, but not `subs` itself, so
+        # as not to recurse; `subs` is left intact for the other occurrences
         if self in subs:
-            new = subs.pop(self)
+            new = subs[self]
+            rest = {k: v for k, v in subs.items() if k != self}
             try:
-                new, flag = new._xreplace(subs)
+                new, flag = new._xreplace(rest)
                 return new, True
             except AttributeError:
                 return new, True

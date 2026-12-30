@@ -5,7 +5,7 @@ import pytest
 
 from devito import (
     NODE, Boundary, Derivative, Eq, FreeSurface, Function, Grid, Operator, Sponge,
-    TimeFunction, VectorTimeFunction, div, grad, solve
+    TimeFunction, VectorTimeFunction, cos, div, grad, sin, solve
 )
 from devito.passes.equations import lower_boundary
 
@@ -249,6 +249,12 @@ class TestLowering:
         for e in out[1:]:
             assert e.rhs == u.dx2 + ((2*eps + 1) * u).dx2 + u.dy2
 
+        # Evaluated, so that the terms of a vanishing angle vanish with it
+        tilted = Eq(u.forward, cos(eps)**2 * u.dx2 + sin(eps) * cos(eps) * u.dxdy,
+                    subdomain=grid.physical)
+        out = lower_boundary([tilted, Identity(u, subs={eps: 0})])
+        assert all(e.rhs == u.dx2 for e in out[1:])
+
         # Composed, each Boundary applies its own substitutions
         out = lower_boundary([eq, Identity(u, subs={eps: 0}),
                               Identity(u, subs={delta: 0})])
@@ -312,6 +318,15 @@ class TestLowering:
 
 
 class TestSponge:
+
+    def test_no_sides(self):
+        """A layer on no side reaches no slab."""
+        grid = Grid(shape=(10, 8), padding=2)
+        u = TimeFunction(name='u', grid=grid)
+        eq = Eq(u.forward, u + 1, subdomain=grid.physical)
+        sponge = Sponge(u, sides=())
+        assert sponge.regions == ()
+        assert lower_boundary([eq, sponge]) == (eq,)
 
     def test_profile(self):
         grid = Grid(shape=(10, 8), padding=((3, 2), (0, 4)))

@@ -181,6 +181,14 @@ class TestFD:
             expr = expr.xreplace(mapper)
         assert evaluated_expr == expr.evaluate
 
+    def test_xreplace_repeated(self):
+        """Every occurrence of an equal derivative is replaced."""
+        u = Function(name='u', grid=self.grid, space_order=2)
+        v = Function(name='v', grid=self.grid, space_order=2)
+        a = Symbol('a')
+        new = (u.laplace - v*u.dx2).xreplace({u.dx2: a})
+        assert not new.has(u.dx2) and new.coeff(a) + v == 1
+
     @pytest.mark.parametrize('SymbolType, derivative, dim', [
         (Function, 'dx2', 3), (Function, 'dy2', 3),
         (TimeFunction, 'dx2', 3), (TimeFunction, 'dy2', 3), (TimeFunction, 'dt', 2)

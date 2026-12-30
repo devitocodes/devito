@@ -9,6 +9,7 @@ equations of an Operator says what its field obeys on the slabs, and
 """
 
 import numpy as np
+import sympy
 
 from devito.finite_differences.elementary import Max, Min, sign
 from devito.symbolics import retrieve_derivatives, retrieve_functions, uxreplace
@@ -104,7 +105,16 @@ class Boundary:
         """
         if not self.subs:
             return eq
-        return eq._rebuild(rhs=uxreplace(eq.rhs, self.subs))
+        rhs = uxreplace(eq.rhs, self.subs)
+        # Evaluated where the values make it numeric, so that, e.g., the terms
+        # in `sin(theta)` vanish with `theta`
+        while True:
+            numeric = {f: f.func(*f.args) for f in rhs.atoms(sympy.Function)
+                       if f.args and all(i.is_Number for i in f.args)}
+            numeric = {k: v for k, v in numeric.items() if v != k}
+            if not numeric:
+                return eq._rebuild(rhs=rhs)
+            rhs = uxreplace(rhs, numeric)
 
     @property
     def grid(self):
@@ -126,6 +136,8 @@ class Boundary:
         corner defines the update across all of it.
         """
         dims = self.grid.dimensions
+        if not self.sides:
+            return ()
         first = min(dims.index(d) for d, _ in self.sides)
         return tuple(s for s in self.grid.boundary
                      if (s.dimension, s.side) in self.sides
