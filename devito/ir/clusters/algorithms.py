@@ -51,7 +51,7 @@ def clusterize(exprs, **kwargs):
     clusters = normalize(clusters, **kwargs)
 
     # Derive the necessary communications for distributed-memory parallelism
-    clusters = communications(clusters)
+    clusters = communications(clusters, **kwargs)
 
     return ClusterGroup(clusters)
 
@@ -479,12 +479,12 @@ class Stepper(Queue):
 
 
 @timed_pass(name='communications')
-def communications(clusters):
+def communications(clusters, **kwargs):
     """
     Enrich a sequence of Clusters by adding special Clusters representing data
     communications for distributed parallelism.
     """
-    clusters = HaloComms().process(clusters)
+    clusters = HaloComms(**kwargs).process(clusters)
     clusters = reduction_comms(clusters)
 
     check_halo_writes(clusters)
@@ -501,7 +501,8 @@ class HaloComms(Queue):
     _q_guards_in_key = True
     _q_properties_in_key = True
 
-    B = Symbol(name='⊥')
+    def __init__(self, sregistry, **kwargs):
+        self.sregistry = sregistry
 
     def process(self, clusters):
         return self._process_fatd(clusters, 1, seen=set())
@@ -524,23 +525,15 @@ class HaloComms(Queue):
                not d._defines & hs.distributed_aindices:
                 continue
 
-            points = set()
-            for f in hs.fmapper:
-                for a in c.scope.getreads(f):
-                    points.add(a.access)
+            reads = {a.access for f in hs.fmapper for a in c.scope.getreads(f)}
+            writes = {a.access for a in c.scope.accesses if a.is_write} - reads
 
-            # We also add all written symbols to ultimately create mock WARs
-            # with `c`, which will prevent the newly created HaloTouch to ever
-            # be rescheduled after `c` upon topological sorting
-            points.update(a.access for a in c.scope.accesses if a.is_write)
-
-            # Sort for determinism
-            # NOTE: not sorting might impact code generation. The order of
-            # the args is important because that's what search functions honor!
-            points = sorted(points, key=str)
-
-            # Construct the HaloTouch Cluster
-            expr = Eq(self.B, HaloTouch(*points, halo_scheme=hs))
+            touch = HaloTouch(reads=sorted(reads, key=str),
+                              consumer_writes=sorted(writes, key=str),
+                              ispace=c.ispace, halo_scheme=hs)
+            # Each exchange gets its own mock write so independent exchanges can reorder
+            mock = Symbol(name=self.sregistry.make_name(prefix='⊥'))
+            expr = Eq(mock, touch)
 
             key0 = lambda i: i in prefix[:-1] or i in hs.loc_indices  # noqa: B023
             key1 = lambda i: not i._defines & set(hs.distributed_defined)  # noqa: B023

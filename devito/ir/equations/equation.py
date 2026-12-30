@@ -107,9 +107,15 @@ class IREq(sympy.Eq, Pickable):
 
     @cached_property
     def reads_explicit(self):
-        terminals = set(retrieve_accesses(self.rhs, deep=True))
+        # A routine may also carry symbolic operands that only order its consumer.
+        try:
+            reads = self.rhs.reads
+        except AttributeError:
+            reads = self.rhs
+
+        terminals = retrieve_accesses(reads, mode='unique', deep=True)
         with suppress(AttributeError):
-            terminals.update(retrieve_accesses(self.lhs.indices))
+            terminals = terminals.union(retrieve_accesses(self.lhs.indices))
 
         return tuple(terminals)
 

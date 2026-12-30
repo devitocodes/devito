@@ -51,10 +51,11 @@ def avoid_denormals(iet, platform=None, **kwargs):
 
     header = (cgen.Comment('Flush denormal numbers to zero in hardware'),
               cgen.Statement('_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON)'),
-              cgen.Statement('_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON)'),
-              cgen.Line())
+              cgen.Statement('_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON)'))
 
-    body = iet.body._rebuild(body=(EmptyList(header=header),) + iet.body.body)
+    # New threads inherit the caller's floating-point mode. Set it before
+    # `allocs` and `body`, which may create OpenMP workers or pthreads.
+    body = iet.body._rebuild(init=(EmptyList(header=header),) + iet.body.init)
     iet = iet._rebuild(body=body)
 
     return iet, {'includes': ('xmmintrin.h', 'pmmintrin.h')}

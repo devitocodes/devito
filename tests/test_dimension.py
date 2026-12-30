@@ -1898,6 +1898,20 @@ class TestConditionalDimension:
         assert len(trees) == 3
         assert trees[1][1].nodes[0].is_Conditional
 
+    @pytest.mark.parametrize('indirect', [False, True])
+    def test_topofuse_guard_dependence(self, indirect):
+        """Produce the field read by the guard before evaluating it."""
+        grid = Grid(shape=(8, 8))
+        x = grid.dimensions[0]
+        q, h = [Function(name=i, grid=grid) for i in 'qh']
+        g = Function(name='g', dimensions=(x,), shape=(grid.shape[0],))
+        cd = ConditionalDimension(name='cd', parent=x, condition=q[x, 0] > 0,
+                                  indirect=indirect)
+
+        eqs = [Eq(q, 1), Eq(g, 2, implicit_dims=cd), Eq(h, g + 1)]
+        Operator(eqs)()
+        assert np.all(h.data == 3)
+
     def test_diff_guards_halts_topofuse(self):
         grid = Grid(shape=(4,))
         time = grid.time_dim

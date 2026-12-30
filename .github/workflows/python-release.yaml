@@ -1,0 +1,42 @@
+name: Python release
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  update:
+    name: "Support the latest Python release"
+    if: github.repository == 'devitocodes/devito'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Update the supported Python versions
+      run: python3 scripts/update_python_version.py
+
+    # No-op if nothing changed. An already open PR is updated in place.
+    - name: Open a PR
+      uses: peter-evans/create-pull-request@v8
+      with:
+        branch: python-release
+        commit-message: "deps: Support the latest Python release"
+        title: "deps: Support the latest Python release"
+        labels: |
+          dependencies
+          installation
+        body: |
+          A new stable Python release is available.
+
+          - Close and reopen this PR to start the CI, as GitHub does not run it
+            on PRs opened by a workflow. `pytest-ubuntu-pylatest-gcc14-omp` runs
+            with the new version.
+          - A failure to install means a dependency does not support it yet.

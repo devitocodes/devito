@@ -40,7 +40,8 @@ jobs:
            pytest-ubuntu-py311-gcc11-cxxnoomp,
            pytest-ubuntu-py312-gcc12-cxxomp,
            pytest-ubuntu-py314-gcc13-omp,
-           pytest-ubuntu-py313-gcc14-omp
+           pytest-ubuntu-py313-gcc14-omp,
+           pytest-ubuntu-pylatest-gcc14-omp
         ]
         set: [base, adjoint]
 
@@ -101,6 +102,13 @@ jobs:
           language: "openmp"
           sympy: "1.14"
 
+        # No python-version, so that setup-python reads it from .python-version
+        - name: pytest-ubuntu-pylatest-gcc14-omp
+          os: ubuntu-24.04
+          arch: "gcc-14"
+          language: "openmp"
+          sympy: "1.14"
+
         - set: base
           test-set: 'not adjoint'
 
@@ -116,6 +124,7 @@ jobs:
       uses: actions/checkout@v7
 
     - name: Set up Python ${{ matrix.python-version }}
+      id: setup-python
       uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
@@ -136,7 +145,7 @@ jobs:
 
     - name: Set pip flags for Python 3.12+
       run: |
-          ver="${{ matrix.python-version }}"
+          ver="${{ steps.setup-python.outputs.python-version }}"
           major=${ver%%.*}
           minor=${ver#*.}; minor=${minor%%.*}
           if [ "$major" -eq 3 ] && [ "$minor" -ge 12 ]; then

@@ -5,12 +5,20 @@
 
 version: 2
 updates:
+  # Releases that do not support the Python in `.python-version` are ignored. Without
+  # that file, Dependabot uses the oldest Python allowed by `requires-python`.
   - package-ecosystem: "pip" # See documentation for possible values
     directory: "/" # Location of package manifests
     schedule:
-      interval: "daily"
-    # Use the widen strategy to update requirements to avoid lower bound bump
-    versioning-strategy: "widen"
+      interval: "weekly"
+    # Dependabot stops checking for updates once this many PRs are open (default 5)
+    open-pull-requests-limit: 50
+    # Only update the upper bounds, "widen" is not supported for pip
+    versioning-strategy: "increase-if-necessary"
+    # Update everything in a single PR
+    groups:
+      python:
+        patterns: ["*"]
     # Add assignees
     assignees:
       - "mloubout"
@@ -23,6 +31,10 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 50
+    groups:
+      actions:
+        patterns: ["*"]
     # Add assignees
     assignees:
       - "mloubout"

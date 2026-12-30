@@ -3,6 +3,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Set
 from contextlib import suppress
 from functools import cached_property, reduce
+from itertools import pairwise
 
 import numpy as np
 from multidict import MultiDict
@@ -582,6 +583,26 @@ class DAG:
             return l
         else:
             raise ValueError('graph is not acyclic')
+
+    def with_irreducible_blocks(self, order):
+        """
+        Return a copy whose weakly connected components are the irreducible
+        blocks of `order`, a topological ordering of all nodes.
+
+        Add a forward edge between consecutive nodes whenever an original
+        edge crosses the gap. For example, given the order (A, B, C, D, E),
+        a single edge A -> D adds the chain A -> B -> C -> D and leaves E
+        isolated.
+        """
+        dag = self.clone()
+        pending = set()
+        for left, right in pairwise(order):
+            pending.discard(left)
+            pending.update(self.graph[left])
+            if pending:
+                dag.add_edge(left, right)
+
+        return dag
 
     def connected_components(self, enumerated=False):
         """

@@ -235,8 +235,7 @@ class TensorFunction(AbstractTensor):
     def _evaluate(self, **kwargs):
         def _do_evaluate(x):
             try:
-                expand = kwargs.get('expand', True)
-                return x._evaluate(expand=expand)
+                return x._evaluate(**kwargs)
             except AttributeError:
                 return x
         return self.applyfunc(_do_evaluate)

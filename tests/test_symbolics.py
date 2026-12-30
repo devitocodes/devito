@@ -13,7 +13,7 @@ from devito import (  # noqa
     cos, norm, sin, solve, switchconfig
 )
 from devito.finite_differences.differentiable import Mul, SafeInv, Weights
-from devito.ir import Expression, FindNodes, ccode
+from devito.ir import Expression, FindNodes, Interval, IterationSpace, ccode
 from devito.ir.support.guards import GuardExpr, pairwise_or, simplify_and
 from devito.mpi.halo_scheme import HaloTouch
 from devito.passes.iet.languages.C import CPrinter
@@ -21,16 +21,20 @@ from devito.passes.iet.languages.CXX import CXXPrinter
 from devito.passes.iet.languages.openacc import AccPrinter
 from devito.symbolics import (  # noqa
     INT, BaseCast, CallFromComposite, CallFromPointer, Cast, DefFunction,
-    FieldFromComposite, FieldFromPointer, IntDiv, ListInitializer, Namespace,
-    ReservedWord, RoundUp, Rvalue, SizeOf, VectorAccess, evalrel, pow_to_mul, q_negative,
-    q_positive, retrieve_derivatives, retrieve_functions, retrieve_indexed,
-    subs_if_composite, unevaluate, uxreplace, xreplace_indices
+    FieldFromComposite, FieldFromPointer, IndexedPointer, IntDiv, ListInitializer,
+    Namespace, ReservedWord, RoundUp, Rvalue, SizeOf, VectorAccess, cast, evalrel,
+    has_integer_args, pow_to_mul, q_negative, q_positive, retrieve_derivatives,
+    retrieve_functions, retrieve_indexed, subs_if_composite, unevaluate, uxreplace,
+    xreplace_indices
 )
 from devito.symbolics.unevaluation import Add as UnevalAdd
 from devito.symbolics.unevaluation import Mul as UnevalMul
-from devito.tools import CustomDtype, as_tuple, dtypes_vector_mapper, frozendict
+from devito.tools import (
+    CustomDtype, as_tuple, dtypes_vector_mapper, extract_dtype, frozendict
+)
 from devito.types import (
-    Array, Bundle, ComponentAccess, FIndexed, LocalObject, Object, StencilDimension
+    Array, Bundle, ComponentAccess, CustomDimension, FIndexed, LocalObject, Object,
+    StencilDimension
 )
 from devito.types import Symbol as dSymbol
 from devito.types import Temp
@@ -67,6 +71,27 @@ def test_guard_expr_printing(printer, cls, expected):
     flag = GuardExpr('is_writer', initvalue=cls(value > 0, value < 10))
 
     assert ccode(flag, printer=printer) == f'is_writer({expected})'
+
+
+def test_powered_function_factor_order():
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+
+    assert left._hashable_content()[-3:] == (left.name, left.indices, id(left.function))
+    left_power, right_power = left**2, right**2
+    assert Mul(right_power, left_power).args == (left_power, right_power)
+
+
+@pytest.mark.parametrize('coefficient,power', [(2.0, 1), (1.0, 2), (2.0, 2)])
+def test_named_field_order_in_sums(coefficient, power):
+    grid = Grid(shape=(10,))
+    left = Function(name='a', grid=grid)
+    right = Function(name='b', grid=grid)
+    left_sum = 1.0 + coefficient * left**power
+    right_sum = 1.0 + coefficient * right**power
+
+    assert left_sum.sort_key() < right_sum.sort_key()
 
 
 def test_float_indices():
@@ -278,6 +303,15 @@ def test_bundle():
     assert fg._rebuild().components == fg.components
 
 
+def test_pointer_cast_dtype():
+    dimension = CustomDimension(name='d', symbolic_size=4)
+    table = Array(name='table', dimensions=dimension, dtype=np.uint32)
+    dtype = dtypes_vector_mapper[np.float32, 2]
+    pointer = cast(dtype, '*')(table.indexed, reinterpret=True)
+    access = IndexedPointer(pointer, dimension)
+    assert access.dtype == extract_dtype(access) == dtype
+
+
 def test_call_from_pointer():
     s = Symbol('s')
 
@@ -351,6 +385,17 @@ def test_field_from_composite():
 
     # Free symbols
     assert ffc1.free_symbols == {s}
+
+
+@pytest.mark.parametrize('dtype, expected', [
+    (np.int32, True), (c_uint64, True), (np.float32, False),
+    (CustomDtype('size_t'), False)
+])
+def test_integer_args(dtype, expected):
+    s = dSymbol('s', dtype=dtype)
+
+    assert has_integer_args(s) == expected
+    assert has_integer_args(s, 1) == expected
 
 
 def test_extended_sympy_arithmetic():
@@ -446,6 +491,19 @@ def test_lowered_sign_identity():
     assert ccode(UnevalMul(-1, -1)) == '1'
 
 
+def test_lowered_reciprocal_product():
+    h, k = [dSymbol(i, dtype=np.float32) for i in ('h', 'k')]
+
+    assert ccode(unevaluate(pow_to_mul(1/h**2))) == '1.0F/(h*h)'
+    assert ccode(unevaluate(pow_to_mul(-2.0/h**2))) == '-2.0F/(h*h)'
+    assert ccode(unevaluate(pow_to_mul(-2.0/(h*k**2)))) == '-2.0F/(h*(k*k))'
+    assert ccode(unevaluate(pow_to_mul(-2.0/(h**2*k**2)))) == '-2.0F/(h*h*(k*k))'
+
+
+def test_product_math_macro():
+    assert ccode(-sympy.pi/2) == '-M_PI_2'
+
+
 @pytest.mark.parametrize('cls, lowered', [
     (sympy.Add, UnevalAdd),
     (sympy.Mul, UnevalMul)
@@ -459,6 +517,16 @@ def test_freeze_grouping(cls, lowered):
     assert frozen.args == (c, lowered(b, a))
     assert ccode(frozen) == ccode(expr)
     assert unevaluate(frozen) is frozen
+
+
+def test_freeze_derivative():
+    grid = Grid(shape=(8, 8))
+
+    f = Function(name='f', grid=grid, space_order=4)
+
+    derivative = f.dx._evaluate(expand=False)
+
+    assert unevaluate(derivative) is derivative
 
 
 def test_freeze_equal_instances():
@@ -481,7 +549,7 @@ def test_lowered_integer_offset(dtype, offset, expected):
 
     expr = size + offset
     lowered = unevaluate(expr)
-    assert lowered.args == expr.args
+    assert lowered.args == (size, offset)
     assert ccode(lowered) == 'bx_size' + expected
 
     # Renaming preserves the tree, while printing remains canonical
@@ -663,6 +731,8 @@ def test_roundup():
     with switchconfig(platform='bdw', language='openmp'):
         op = Operator(Eq(u, u + expr))
 
+    assert expr.is_integer is True
+    assert (16*expr) % 16 == 0
     assert ccode(expr) == 'ROUND_UP(a, 16)'
     assert '#define ROUND_UP(a,b)' in str(op)
     assert 'ROUND_UP(a, 16)' in str(op)
@@ -850,14 +920,15 @@ def test_vector_access():
 def test_halo_touch():
     grid = Grid(shape=(3, 3))
     x, y = grid.dimensions
+    space = IterationSpace([Interval(x), Interval(y)])
 
     f = Function(name='f', grid=grid)
     g = Function(name='g', grid=grid)
 
     # Hashing and equality
-    ht0 = HaloTouch(f[x, y], g[x, y])
-    ht1 = HaloTouch(f[x, y], g[x, y])
-    ht2 = HaloTouch(f[x, y], g[x + 1, y + 1])
+    ht0 = HaloTouch(reads=(f[x, y], g[x, y]), ispace=space)
+    ht1 = HaloTouch(reads=(f[x, y], g[x, y]), ispace=space)
+    ht2 = HaloTouch(reads=(f[x, y], g[x + 1, y + 1]), ispace=space)
     assert hash(ht0) == hash(ht1)
     assert ht0 == ht1
     assert ht0 != ht2
@@ -865,7 +936,14 @@ def test_halo_touch():
 
     # Reconstruction
     assert ht0 == ht0._rebuild()
+    assert ht0.compare(ht0._rebuild()) == 0
     assert hash(ht0) == hash(ht0._rebuild())
+
+    # Equal points can have different bounds
+    ht3 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
+    assert ht3 != ht3._rebuild(ispace=space[:1])
+    restored, bounds = pickle.loads(pickle.dumps((ht3, space)))
+    assert restored.ispace == bounds
 
 
 def test_guard_expr_Le():
@@ -1301,10 +1379,13 @@ class TestUxreplace:
         f = Function(name='f', grid=grid)
         g = Function(name='g', grid=grid)
 
-        ht0 = HaloTouch(f[x, y])
-        ht1 = uxreplace(ht0, {f.indexed: g.indexed})
+        space = IterationSpace([Interval(x), Interval(y)])
+        ht0 = HaloTouch(reads=(f[x, y],), consumer_writes=(g[x, y],), ispace=space)
+        assert set(retrieve_indexed(ht0)) == {f[x, y], g[x, y]}
 
-        assert ht1.args == (g[x, y],)
+        ht1 = uxreplace(ht0, {f.indexed: g.indexed, g.indexed: f.indexed})
+        assert ht1.reads == (g[x, y],)
+        assert ht1.consumer_writes == (f[x, y],)
 
     @pytest.mark.parametrize('op', [UnevalAdd, UnevalMul])
     def test_lowered_arithmetic_order(self, op):
@@ -1343,6 +1424,60 @@ class TestUxreplace:
 
         assert rebuilt.strides == (b,)
         assert expr.strides == (a,)
+
+    @pytest.mark.parametrize('op, separator', [(UnevalAdd, ' + '), (UnevalMul, '*')])
+    @pytest.mark.parametrize('dtype', [np.float16, np.float32])
+    def test_uxreplace_order(self, op, separator, dtype):
+        a, b, c, z = [dSymbol(name=n, dtype=dtype) for n in 'abcz']
+        expr = op(c, b, a)
+        assert expr.args == (c, b, a)
+        assert ccode(expr) == separator.join(('a', 'b', 'c'))
+
+        rebuilt = uxreplace(expr, {a: z})
+
+        assert rebuilt.args == (c, b, z)
+        assert ccode(rebuilt) == separator.join(('b', 'c', 'z'))
+        assert uxreplace(rebuilt, {z: a, b: z, c: b}).args == (b, z, a)
+        assert uxreplace(expr, {z: a}) is expr
+
+    @pytest.mark.parametrize('op, result', [(UnevalAdd, 5), (UnevalMul, 6)])
+    def test_uxreplace_reconstruction(self, op, result):
+        a, b, c, z = [dSymbol(name=n) for n in 'abcz']
+        nested = op(b, c)
+        expr = op(a, nested)
+
+        assert uxreplace(expr, {a: z}).args == (z, nested)
+        assert uxreplace(op(a, b), {a: Number(2), b: Number(3)}) == result
+
+    @pytest.mark.parametrize('op', [UnevalAdd, UnevalMul])
+    def test_uxreplace_compound_order(self, op):
+        a, b, c, d, t, z = [dSymbol(name=n) for n in 'abcdtz']
+        expr = op(a, b, c, d)
+
+        rebuilt = uxreplace(expr, {expr: {c: t, d: None}, b: z})
+
+        assert rebuilt.args == (a, z, t)
+
+    def test_unevaluated_factorization(self):
+        grid = Grid(shape=(8,))
+
+        a, b, c, z, out, ref = [Function(name=n, grid=grid, space_order=0)
+                                for n in ('a', 'b', 'c', 'z', 'out', 'ref')]
+
+        eq = uxreplace(Eq(out, UnevalAdd(UnevalMul(a, b), UnevalMul(a, c))), {a: z})
+        eq0 = Eq(ref, z*b + z*c)
+
+        reference = Operator(eq0, opt='noop')
+        candidate = Operator(eq, opt='advanced')
+
+        z.data[:] = (np.arange(8) + 1)*.125
+        b.data[:] = np.arange(8) + 1
+        c.data[:] = -np.arange(8)*.03125
+
+        assert 'b[x]*z[x] + c[x]*z[x]' in str(candidate)
+        reference.apply()
+        candidate.apply()
+        assert np.allclose(out.data, ref.data)
 
 
 def test_minmax():

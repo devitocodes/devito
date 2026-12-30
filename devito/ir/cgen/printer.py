@@ -18,10 +18,10 @@ from devito import configuration
 from devito.arch.compiler import AOMPCompiler
 from devito.symbolics.extended_sympy import BitwiseAnd
 from devito.symbolics.inspection import has_integer_args, sympy_dtype
-from devito.symbolics.queries import q_leaf
+from devito.symbolics.queries import q_leaf, q_reciprocal
 from devito.tools import (
     ctypes_to_cstr, ctypes_vector_mapper, dtype_to_ctype, dtypes_vector_mapper,
-    memoized_func
+    memoized_func, split
 )
 from devito.types.basic import AbstractFunction
 
@@ -287,30 +287,51 @@ class BasePrinter(CodePrinter):
         return '%'.join(args)
 
     def _print_Mul(self, expr):
-        args, neg = [], False
-        # SymPy's CodePrinter extracts negative coefficients with the standalone
-        # _keep_coeff helper, which can rebuild a plain SymPy Mul. Since this
-        # is not a method, UnevalMul cannot override it. Extract signs before
-        # delegating to preserve the product's class without patching SymPy or
-        # copying its multiplication printer.
+        args, divisors = [], {}
+        neg = False
+
+        # Track divisors by factor since printing may reorder the product
         for a in expr.args:
-            if a.is_Number and a.is_negative:
+            if q_reciprocal(a):
+                base, exp = a.args
+                divisors[a] = base if exp == -1 else sympy.Pow(base, -exp, evaluate=False)
+            elif a.is_Number and a.is_negative:
+                # Extract the sign before SymPy can flatten an unevaluated product
                 a = -a
                 neg = not neg
                 if a == 1:
                     continue
             args.append(a)
+
         args = args or [S.One]
 
-        if len(args) > 1:
-            term = super()._print_Mul(expr.func(*args, evaluate=False))
-        else:
+        if len(args) == 1:
             term = self.parenthesize(args[0], precedence(expr))
+        else:
+            product = expr.func(*args, evaluate=False)
+
+            # After pow_to_mul, _print_Pow emits `1.0F/(h*h)`. For a scaled
+            # reciprocal, SymPy's _print_Mul handles the division itself and
+            # adds a second pair of parentheses, giving `-2.0F/((h*h))`.
+            if any(a.is_Mul for a in divisors.values()):
+                prec = precedence(product)
+                if self.order not in ('old', 'none'):
+                    args = product.as_ordered_factors()
+                den, num = split(args, divisors.__contains__)
+                lhs = '*'.join(self.parenthesize(a, prec) for a in num or [S.One])
+
+                # A product in first position needs no extra parentheses.
+                # In `h*(k*k)`, dropping them would multiply h by k first.
+                rhs = '*'.join(self.parenthesize(divisors[a], prec, strict=i == 0)
+                               for i, a in enumerate(den))
+                term = f'{lhs}/({rhs})'
+            else:
+                term = super()._print_Mul(product)
 
         if neg:
             return term[1:] if term.startswith('-') else f'-{term}'
-        else:
-            return term
+
+        return term
 
     def _print_fmath_func(self, name, expr):
         args = ",".join([self._print(i) for i in expr.args])

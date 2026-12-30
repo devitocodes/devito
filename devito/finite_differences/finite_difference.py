@@ -2,14 +2,15 @@ from collections.abc import Iterable
 from contextlib import suppress
 
 import numpy as np
-from sympy import sympify
+from sympy import Rational, S, sympify
 
 from devito.logger import warning
+from devito.tools import extract_dtype, infer_dtype
 
 from .differentiable import DiffDerivative, EvalDerivative, Weights, merge_growth
 from .tools import (
-    centered, check_input, direct, fd_weights_registry, generate_indices, left,
-    process_weights, right, transpose
+    TaylorWeights, centered, check_input, direct, fd_weights_registry, generate_indices,
+    left, process_weights, right, transpose
 )
 
 __all__ = [
@@ -23,11 +24,9 @@ __all__ = [
     'transpose',
 ]
 
-# Number of significant digits the FD weights are evaluated to: 9 is enough in single
-# (and half) precision and keeps code generation deterministic; 20 keeps
-# double-precision literals within one ulp
-_PRECISION = {np.float16: 9, np.float32: 9, np.float64: 20,
-              np.complex64: 9, np.complex128: 20}
+# Nine significant digits keep FP32 code generation deterministic. Twenty
+# keep FP64 literals within one ULP. FP16 weights are rounded in _evaluate_weights.
+_PRECISION = {np.float32: 9, np.float64: 20, np.complex64: 9, np.complex128: 20}
 
 
 @check_input
@@ -129,7 +128,7 @@ def index_at(expr, dim):
 @check_input
 def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
                        coefficients='taylor', expand=True, weights=None, side=None,
-                       subdomain=None):
+                       subdomain=None, arithm_mode='default', spacing_map=None):
     """
     Arbitrary-order derivative of a given expression.
 
@@ -159,6 +158,10 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
         If given, `expr` is treated as zero outside `subdomain` (see
         `Derivative`'s `halo`): each stencil tap is multiplied by the
         indicator of `subdomain` at the point it reads.
+    arithm_mode : {'default', 'fp16'}, optional
+        Use FP32 or FP16 weights, respectively, for half-precision fields.
+    spacing_map : dict, optional
+        Known spacing values, e.g. `grid.spacing_map`. Other spacings stay symbolic.
 
     Returns
     -------
@@ -179,7 +182,8 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
     coefficients = 'taylor' if dim.is_Time else expr.coefficients
 
     return make_derivative(expr, dim, fd_order, deriv_order, side,
-                           matvec, x0, coefficients, expand, weights, subdomain)
+                           matvec, x0, coefficients, expand, weights, subdomain,
+                           arithm_mode=arithm_mode, spacing_map=spacing_map)
 
 
 # Backward compatibility
@@ -188,10 +192,10 @@ def first_derivative(expr, dim, fd_order, **kwargs):
 
 
 def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coefficients,
-                    expand, weights=None, subdomain=None):
-    # Always expand time derivatives to avoid issue with buffering and streaming.
-    # Time derivative are almost always short stencils and won't benefit from
-    # unexpansion in the rare case the derivative is not evaluated for time stepping.
+                    expand, weights=None, subdomain=None, arithm_mode='default',
+                    spacing_map=None):
+    """Build an expanded sum or an indexed stencil from the same weights."""
+    # Expand short time stencils to simplify buffering and streaming
     expand = True if dim.is_Time else expand
 
     # The stencil indices
@@ -210,16 +214,16 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
         wdim = None
         weights = fd_weights_registry['taylor'](expr, deriv_order, indices, x0)
 
-    # Did fd_weights_registry return a new Function/Expression instead of a values?
+    # A Function-valued stencil supplies one coefficient per index
     if wdim is not None:
         weights = [weights._subs(wdim, i) for i in range(len(indices))]
 
-    # Enforce fixed precision FD coefficients to avoid variations in results
-    scale = dim.spacing**(-deriv_order) if scale else 1
-    # An integer or untyped expression has no floating-point precision of its
-    # own, so it and any dtype without an entry take the single-precision digits
-    precision = _PRECISION.get(expr.dtype, _PRECISION[np.float32])
-    weights = [sympify(scale * w).evalf(precision) for w in weights]
+    if scale:
+        factor = dim.spacing**(-deriv_order)
+        weights = [factor*w for w in weights]
+
+    weights, dtype = _evaluate_weights(weights, expr.dtype, dim.spacing,
+                                       arithm_mode, spacing_map)
 
     # Transpose the FD, if necessary
     if matvec == transpose:
@@ -245,7 +249,7 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
 
     if not expand and indices.expr is not None:
         weights = Weights(name='w', dimensions=indices.free_dim,
-                          initvalue=weights, dtype=expr.dtype)
+                          initvalue=weights, dtype=dtype)
 
         # Inject the StencilDimension
         # E.g. `x + i*h_x` into `f(x)` s.t. `f(x + i*h_x)`
@@ -253,10 +257,11 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
         if subdomain is not None:
             expr = expr * subdomain._indicator(dim.root, indices.offset(indices.expr))
 
-        # Re-evaluate any off-the-grid Functions potentially impacted by the FD
-        # unless a pure number
+        # Interpolate Functions shifted off the grid
         with suppress(AttributeError):
-            expr = expr._evaluate(expand=False)
+            expr = expr._evaluate(
+                expand=False, arithm_mode=arithm_mode, spacing_map=spacing_map
+            )
 
         deriv = DiffDerivative(
             expr*weights, {dim: indices.free_dim}, deriv_order=deriv_order,
@@ -270,12 +275,102 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
             if subdomain is not None:
                 term = term * subdomain._indicator(dim.root, indices.offset(i))
 
-            # Re-evaluate any off-the-grid Functions potentially impacted by the FD
-            # unless a pure number
+            # Interpolate Functions shifted off the grid
             with suppress(AttributeError):
-                term = term.evaluate
+                term = term._evaluate(
+                    arithm_mode=arithm_mode, spacing_map=spacing_map
+                )
+
             terms.append(term)
 
         deriv = EvalDerivative(*terms, base=expr, growth=growth)
 
     return deriv
+
+
+def _evaluate_weights(weights, dtype, spacing, arithm_mode, spacing_map):
+    """
+    Return the stencil coefficients and their storage dtype.
+
+    If the field or spacing is FP16 and `spacing_map` supplies a finite
+    numeric spacing, substitute its exact rational value before rounding
+    the coefficients. Unspecified spacings remain symbolic.
+
+    Examples
+    --------
+    For an FP16 field, the default arithmetic mode uses FP32 weights.
+    With `arithm_mode='fp16'` and `h = 1`, the coefficient `1/(12*h)`
+    rounds to `0.08331298828125`.
+
+    With `h = np.float16(0.3)`, the supplied value is `0.300048828125`.
+    Rounding `1/h` to FP16 before dividing by 12 gives `0.277587890625`.
+    Rounding `1/(12*h)` only at the end gives `0.27783203125`.
+
+    If `u` is 1 everywhere, computing `u.dx2` simply adds up the stencil
+    weights. They must sum to zero because the derivative of a constant is zero.
+
+    For a five-point stencil with `h_x = 10`, rounding each weight to FP16
+    independently gives a sum of `1.14e-5`. Changing the center weight alone
+    cannot cancel this error in FP16. Devito adjusts the center and the two
+    outermost weights so the stored weights sum to exactly zero.
+
+    At runtime, rounding during FP16 addition can still produce a small
+    nonzero result.
+    """
+    values = [sympify(w) for w in weights]
+
+    # In u.dxdy, u.dx can already be FP32 while h_y is still FP16
+    if spacing_map and spacing in spacing_map:
+        h = sympify(spacing_map[spacing])
+        if h.is_Number and \
+           h.is_finite and \
+           np.float16 in (dtype, extract_dtype(spacing)):
+            subs = {spacing: Rational(h)}
+            values = [w.xreplace(subs) for w in values]
+
+    # Even integer fields need real coefficients
+    if dtype != np.float16 or arithm_mode != 'fp16':
+        dtype = infer_dtype([dtype, np.float32])
+        precision = _PRECISION.get(dtype, _PRECISION[np.float32])
+        return [w.evalf(precision) for w in values], dtype
+
+    # Leave runtime expressions symbolic and preserve out-of-range diagnostics
+    limit = float(np.finfo(np.float16).max)
+    if not all(w.is_Number and w.is_real and abs(w) <= limit for w in values):
+        return values, dtype
+
+    # Round explicit and registered coefficients independently
+    rounded = np.asarray(values, dtype=np.float16)
+    if isinstance(weights, TaylorWeights) and weights.is_zero_sum:
+        _balance_weights(rounded, limit)
+
+    # Keep exact zeros so that stencil lowering can omit those terms
+    return [sympify(float(w)) if w else S.Zero for w in rounded], dtype
+
+
+def _balance_weights(weights, limit):
+    """
+    Restore the zero sum of rounded derivative weights in place.
+
+    Start with the largest weights and pass any rounding error on to
+    smaller weights, whose FP16 spacing is finer. For a symmetric stencil
+    `[a, b, c, b, a]`, adjust `c` first, then split the remaining correction
+    equally between the two copies of `b` and finally those of `a`.
+    """
+    residual = weights.sum(dtype=np.float64)
+    if residual == 0:
+        return
+
+    symmetric = np.array_equal(weights, weights[::-1])
+    n = (len(weights) + 1)//2 if symmetric else len(weights)
+
+    for i in np.argsort(-np.abs(weights[:n])):
+        j = len(weights) - 1 - i if symmetric else i
+        count = 1 if i == j else 2
+
+        # Measure the actual correction after rounding back to FP16
+        old = np.float64(weights[i])
+        weights[i] = weights[j] = np.clip(old - residual/count, -limit, limit)
+        residual += count * (weights[i] - old)
+        if residual == 0:
+            break
