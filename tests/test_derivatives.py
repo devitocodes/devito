@@ -979,6 +979,44 @@ class TestFD:
 
         assert np.allclose(v.data[so//2:-so//2], 2., rtol=0, atol=1e-10)
 
+    def test_widen_short_stencil_staggered(self):
+        """
+        The second derivative of a staggered Function at the nodes with
+        `space_order=2` needs a wider stencil, rather than silently evaluating
+        to zero. It is the same 4-point stencil as with `space_order=4`.
+        """
+        grid = Grid((11,))
+        x = grid.dimensions[0]
+        h_x = x.spacing
+        vx2 = Function(name='vx', grid=grid, space_order=2, staggered=x)
+        vx4 = Function(name='vx', grid=grid, space_order=4, staggered=x)
+
+        expr = vx2.dx2(x0={x: x}).evaluate
+        assert str(expr) == str(vx4.dx2(x0={x: x}).evaluate)
+
+        # `vx2` sits at `x + h_x/2`, so these are `x - 3*h_x/2`, ..., `x + 3*h_x/2`
+        expected = (vx2.subs(x, x - 2*h_x) - vx2.subs(x, x - h_x) -
+                    vx2 + vx2.subs(x, x + h_x)) / (2*h_x**2)
+        assert simplify(expr - expected) == 0
+
+    def test_widen_short_stencil_third_derivative(self):
+        """
+        A third derivative needs at least 4 points, more than a centered
+        `space_order=2` stencil, so it uses the 5-point `space_order=4` one.
+        """
+        grid = Grid((11,))
+        x = grid.dimensions[0]
+        h_x = x.spacing
+        f2 = Function(name='f', grid=grid, space_order=2)
+        f4 = Function(name='f', grid=grid, space_order=4)
+
+        expr = f2.diff(x, x, x).evaluate
+        assert str(expr) == str(f4.diff(x, x, x).evaluate)
+
+        expected = (-f2.subs(x, x - 2*h_x) + 2*f2.subs(x, x - h_x) -
+                    2*f2.subs(x, x + h_x) + f2.subs(x, x + 2*h_x)) / (2*h_x**3)
+        assert simplify(expr - expected) == 0
+
 
 class TestWeights:
 

@@ -270,7 +270,8 @@ fd_weights_registry = {'taylor': numeric_weights, 'standard': numeric_weights,
 coeff_priority = {'taylor': 1, 'standard': 1}
 
 
-def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights=0):
+def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights=0,
+                     deriv_order=0):
     """
     Indices for the finite-difference scheme.
 
@@ -289,6 +290,11 @@ def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights
         finite difference. Defaults to `direct`.
     x0 : dict of {Dimension: Dimension or Expr or Number}, optional
         Origin of the scheme, ie. `x`, `x + .5 * x.spacing`, ...
+    nweights : int, optional
+        Number of user-provided weights, if any.
+    deriv_order : int, optional
+        Order of the derivative. The stencil is widened, if necessary, to the
+        `deriv_order + 1` points needed to approximate it.
 
     Returns
     -------
@@ -333,6 +339,11 @@ def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights
             o_max += 1
         else:
             o_min -= 1
+
+    # Widen symmetrically if too short for `deriv_order`, e.g. off-grid `dx2`.
+    # User-provided weights fix the stencil size, so they are left as is
+    while not nweights and o_max - o_min < deriv_order:
+        o_min, o_max = o_min - 1, o_max + 1
 
     # StencilDimension and expression
     d = make_stencil_dimension(expr, o_min, o_max)
