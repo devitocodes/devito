@@ -4,18 +4,24 @@ and resampling.
 """
 
 import pickle
+from contextlib import nullcontext
 from itertools import product
+from unittest import mock
 
 import numpy as np
 import pytest
 
 from devito import (
     CurvilinearGrid, CurvilinearMap, Derivative, Dimension, Eq, Function, Grid, Inc,
-    MeshMap, Operator, SparseFunction, SubDomain, TerrainFollowing, resample
+    MeshMap, Operator, SparseFunction, SubDomain, SubDomainSet, TerrainFollowing,
+    TimeFunction, resample, sin
 )
 from devito.finite_differences.interpolation import position
 from devito.finite_differences.weights import RowWeights
+from devito.ir.iet import Expression, FindNodes, retrieve_iteration_tree
 from devito.mpi import MPI
+from devito.symbolics import retrieve_indexed
+from devito.types.dimension import MultiSubDimension
 from devito.types.grid import MappedGrid
 
 EXTENT = (1000., 800.)
@@ -272,6 +278,77 @@ class TestMaps:
         assert sine_grid(21).constant_rows(sine_grid(21).jacobian) is None
         with pytest.raises(ValueError, match='geometric'):
             grid.copy_term(Function(name='g', grid=grid), 'g_copy')
+
+    @pytest.mark.parametrize('expand', [True, False])
+    def test_constant_rows_operator(self, expand):
+        """Below the curved rows, an Operator reads the constants of the terms."""
+        grid = layer_grid(41)
+        xi, eta = grid.computational_dimensions
+        y = grid.dimensions[-1]
+        u = Function(name='u', grid=grid, space_order=8)
+        u.data[:] = np.random.default_rng(0).random(u.shape)
+        coefficients = grid.laplacian_coefficients_at({y: y + y.spacing/2})
+        expr = (coefficients[(eta, eta)]*u.diff(eta)).diff(eta)/grid.jacobian + \
+            (grid.laplacian_coefficients_at({})[(xi, eta)]*u.diff(xi)).diff(eta)
+
+        v = Function(name='v', grid=grid, space_order=8)
+        op = Operator(Eq(v, expr), opt=('advanced', {'expand': expand}))
+        op()
+        with mock.patch.object(CurvilinearGrid, 'constant_rows', return_value=None):
+            w = Function(name='w', grid=grid, space_order=8)
+            Operator(Eq(w, expr.subs(v, w)), opt=('advanced', {'expand': expand}))()
+
+        assert np.allclose(v.data, w.data, rtol=1e-12, atol=1e-12)
+        # The rows above read the geometric terms, those below only constants
+        reads = [any(grid.constant_rows(i.function) for i in retrieve_indexed(e.expr))
+                 for e in FindNodes(Expression).visit(op) if e.write is v]
+        assert reads == [True, False]
+
+    def test_constant_rows_multisubdomain(self):
+        """
+        Over a MultiSubDomain, the invariants of the ranges of rows are computed over
+        all the rows, as those of the MultiSubDomain are.
+        """
+        grid = layer_grid(41)
+        f = Function(name='f', grid=grid, space_order=8)
+        f.data[:] = np.random.default_rng(1).random(f.shape)
+
+        class Box(SubDomainSet):
+            name = 'box'
+
+        bounds = (np.array([2]), np.array([2]), np.array([3]), np.array([3]))
+        box = Box(N=1, bounds=bounds, grid=grid)
+        results = []
+        for constant in (True, False):
+            u = TimeFunction(name='u', grid=grid, space_order=8)
+            u.data[:] = 1
+            eq = Eq(u.forward, u + sin(f)*grid.jacobian*u.dy, subdomain=box)
+            terms = nullcontext() if constant else \
+                mock.patch.object(CurvilinearGrid, 'constant_rows', return_value=None)
+            with terms:
+                op = Operator(eq)
+            op(time_M=3)
+            results.append(np.array(u.data))
+            if constant:
+                hoisted = [t for t in retrieve_iteration_tree(op) if any(
+                    e.write.is_Array for e in FindNodes(Expression).visit(t))]
+                assert hoisted and not any(isinstance(d, MultiSubDimension)
+                                           for t in hoisted for i in t
+                                           for d in i.dim._defines)
+        assert np.allclose(*results, rtol=1e-12)
+
+    def test_constant_rows_buffering(self):
+        """A buffered Function read over the ranges of rows is buffered over all."""
+        grid = layer_grid(41)
+        usave = TimeFunction(name='usave', grid=grid, space_order=8, save=4)
+        v = Function(name='v', grid=grid, space_order=8)
+        eqs = [Eq(usave.forward, usave + 1), Eq(v, v + usave*grid.jacobian)]
+
+        Operator(eqs, opt='buffering')(time_M=2)
+
+        # Each step adds `usave` at that step, 0, 1 and 2
+        expected = 3*np.array(grid.jacobian.data)
+        assert np.allclose(v.data, expected, rtol=1e-12)
 
     def test_constant_metrics(self):
         """

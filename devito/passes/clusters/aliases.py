@@ -1227,11 +1227,21 @@ def optimize_clusters_msds(clusters):
     processed = []
     for c in clusters:
         msds = [d for d in c.ispace.itdims if isinstance(d, MultiSubDimension)]
-        if not msds:
+        # The ranges of rows of a MultiSubDimension, over those of its root instead
+        rows = [d for d in c.ispace.itdims
+                if d.is_Rows and isinstance(d.parent, MultiSubDimension)]
+        if not msds and not rows:
             processed.append(c)
             continue
 
         mapper = {d: d.root for d in msds}
+        for d in rows:
+            bounds = {d.parent.symbolic_min: d.root.symbolic_min,
+                      d.parent.symbolic_max: d.root.symbolic_max}
+            low, high = (b.xreplace(bounds) for b in (d.symbolic_min, d.symbolic_max))
+            mapper[d] = d._rebuild(name=f'{d.name}_{d.root.name}', parent=d.root,
+                                   symbolic_min=low, symbolic_max=high,
+                                   symbolic_size=high - low + 1)
 
         processed.append(c.subs(mapper))
 
@@ -1672,7 +1682,8 @@ class ScheduledAlias(tuple, Reconstructable):
         depth = max([d._depth for d in bdims], default=0)
         mapper = {d.root: d for d in bdims if d._depth == depth}
 
-        mapper.update({d.root: d for d in self.ispace.itdims if d.is_AbstractSub})
+        mapper.update({d.root: d for d in self.ispace.itdims
+                       if d.is_AbstractSub or d.is_Rows})
 
         return tuple(mapper.get(d.root, d) for d in self.writeto.itdims)
 

@@ -35,8 +35,8 @@ from devito.parameters import configuration
 from devito.passes import (
     Graph, error_mapper, finalize_args, fission_writes, generate_implicit,
     generate_macros, is_on_device, lower_dtypes, lower_index_derivatives,
-    lower_local_scatters, lower_local_sums, minimize_symbols, optimize_pows, split_rows,
-    subsampling, unevaluate
+    lower_local_scatters, lower_local_sums, minimize_symbols, optimize_pows,
+    split_constant_rows, split_rows, subsampling, unevaluate
 )
 from devito.symbolics import estimate_cost, subs_op_args
 from devito.tools import (
@@ -429,6 +429,10 @@ class Operator(Callable):
         # iteration. Before specialization, so that blocking tiles the swapped
         # Dimensions
         clusters = subsampling(clusters)
+
+        # The rows from where Functions are constants, e.g. the metric terms of a
+        # CurvilinearGrid, take them instead, before the backend passes
+        clusters = split_constant_rows(clusters, **kwargs)
 
         clusters = cls._specialize_clusters(clusters, **kwargs)
 

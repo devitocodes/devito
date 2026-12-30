@@ -1,6 +1,7 @@
 from collections import defaultdict, namedtuple
 from functools import cached_property
 from itertools import chain, groupby
+from operator import attrgetter
 
 import numpy as np
 from sympy import And
@@ -674,22 +675,25 @@ class BufferDescriptor:
             if c.is_wild:
                 continue
 
-            bufferdim = any(i in c.ispace.dimensions for i in self.bdims)
-            xd_only = all(d._defines & self.xd._defines for d in c.ispace.dimensions)
+            # Over ranges of rows, the buffer spans their parent
+            ispace = c.ispace.promote(attrgetter('is_Rows'), mode='total')
+
+            bufferdim = any(i in ispace.dimensions for i in self.bdims)
+            xd_only = all(d._defines & self.xd._defines for d in ispace.dimensions)
 
             if bufferdim or xd_only:
                 # `c` iterates (at least some of) the buffer's spatial dims
-                edims = [d for d in self.bdims if d not in c.ispace.dimensions]
+                edims = [d for d in self.bdims if d not in ispace.dimensions]
                 if not edims:
-                    ispaces.add(c.ispace)
+                    ispaces.add(ispace)
                 else:
                     # Add all missing buffering dimensions and reorder to
                     # avoid duplicates with different ordering
-                    ispaces.add(c.ispace.insert(self.dim, edims).reorder())
-            elif self.f in c.functions and self.dim.root in c.ispace.dimensions:
+                    ispaces.add(ispace.insert(self.dim, edims).reorder())
+            elif self.f in c.functions and self.dim.root in ispace.dimensions:
                 # `c` accesses `f` indirectly (e.g. interpolation), so it doesn't
                 # iterate `bdims`; span the buffer's own Dimensions instead
-                tispace = c.ispace.project(lambda i: i._defines & self.dim.root._defines)
+                tispace = ispace.project(lambda i: i._defines & self.dim.root._defines)
                 indirect.add(tispace.insert(self.dim, list(self.bdims)))
 
         # Indirect accessors define the ispace only for a read-only streamed
