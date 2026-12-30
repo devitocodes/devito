@@ -26,7 +26,7 @@ from devito.ir.iet import (
 )
 from devito.ir.support.space import Backward, Forward
 from devito.mpi import MPI
-from devito.mpi.distributed import CustomTopology
+from devito.mpi.distributed import INT_MAX, CustomTopology
 from devito.mpi.halo_scheme import HaloScheme
 from devito.mpi.routines import (
     ComputeCall, ComputeFunction, HaloUpdateCall, HaloUpdateList, HaloWaitCall, MPICall,
@@ -207,8 +207,13 @@ class TestDistributor:
             attrs, expected[distributor.nprocs][distributor.myrank], strict=True
         ))
         obj = distributor._obj_neighborhood
-        value = obj._arg_defaults()[obj.name]
+        value = obj._arg_defaults(distributor.narrowest)[obj.name]
         assert all(getattr(value._obj, k) == v for k, v in mapper.items())
+
+        # The narrowest rank along a decomposed Dimension, none past the others
+        mapper = {2: {'nx': 2, 'ny': INT_MAX}, 4: {'nx': 2, 'ny': 2}}
+        assert all(getattr(value._obj, k) == v
+                   for k, v in mapper[distributor.nprocs].items())
 
     @pytest.mark.parallel(mode=[4])
     def test_custom_topology(self, mode):
@@ -725,6 +730,46 @@ class TestNarrowRanks:
         assert min(len(i) for i in grid.distributor.glb_numb) < 8
         _, serial = narrow_run(shape, {'comm': MPI.COMM_SELF})
         assert_as_serial(distributed, serial)
+
+    @pytest.mark.parallel(mode=[(4, m) for m in ALL_MODES])
+    def test_rounds_at_runtime(self, mode):
+        """
+        The rounds of exchanges are read at runtime from the neighborhood: an
+        Operator built once runs as serial on ranks of 16, then 3 or 2, then
+        7 or 6 points, a halo of 8 taking 1, 4 and 2 rounds, while its code
+        loops over `nrounds` and holds no count. Built on a wider decomposition,
+        it has the same neighborhood and code.
+        """
+        def make(n, comm=None):
+            kwargs = {'comm': comm} if comm else {'topology': (4, 1)}
+            grid = Grid(shape=(n, 12), extent=(n - 1., 11.), dtype=np.float64,
+                        **kwargs)
+            u = TimeFunction(name='u', grid=grid, space_order=8)
+            u.data[0] = np.random.default_rng(n).standard_normal(grid.shape)
+            return u
+
+        u = make(26)
+        op = Operator(Eq(u.forward, u + 0.1*u.laplace))
+
+        code = str(op)
+        assert 'for (int ir = 0; ir <= nrounds' in code
+        assert '(7 / (int)(nb->nx)) + 1' in code
+
+        wide = make(64)
+        nb = u.grid.distributor._obj_neighborhood
+        assert wide.grid.distributor._obj_neighborhood == nb
+        assert pickle.loads(pickle.dumps(nb)) == nb
+        assert str(Operator(Eq(wide.forward, wide + 0.1*wide.laplace))) == code
+
+        for n, rounds in [(64, 1), (10, 4), (26, 2)]:
+            v = make(n)
+            distributor = v.grid.distributor
+            assert distributor.exchange_rounds(distributor.dimensions[0], 8) == rounds
+            op.apply(u=v, time_M=4)
+
+            w = make(n, MPI.COMM_SELF)
+            op.apply(u=w, time_M=4)
+            assert_as_serial([v.data_gather()], [w.data_gather()])
 
     @pytest.mark.parallel(mode=[(4, 'basic'), (4, 'overlap2')])
     def test_uninitialized_halo(self, mode):

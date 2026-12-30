@@ -59,10 +59,13 @@ def autotune(operator, args, level, mode):
     if mode in ['preemptive', 'destructive']:
         for p in operator.parameters:
             if isinstance(p, MPINeighborhood):
-                at_args.update(
-                    MPINeighborhood(p.neighborhood, name=p.name)._arg_values()
-                )
-                for i in p.fields:
+                # A copy, not to alter the user's ranks, the narrowest kept
+                obj = at_args[p.name]._obj
+                narrowest = {d: getattr(obj, p.narrowest_field(d))
+                             for d in p.dimensions}
+                nb = MPINeighborhood(p.neighborhood, p.dimensions, name=p.name)
+                at_args.update(nb._arg_defaults(narrowest))
+                for i in p.rank_fields:
                     setattr(at_args[p.name]._obj, i, MPI.PROC_NULL)
             elif isinstance(p, MPIMsgEnriched):
                 at_args.update(

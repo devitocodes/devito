@@ -18,6 +18,9 @@ from devito.tools.cgen import make_struct
 from devito.types import CompositeObject, Constant, Object
 from devito.types.utils import DimensionTuple, GlobalLocal
 
+# The largest C int, a `narrowest` no halo exceeds
+INT_MAX = 2**31 - 1
+
 # Do not prematurely initialize MPI
 # This allows launching a Devito program from within another Python program
 # that has *already* initialized MPI
@@ -187,19 +190,29 @@ class AbstractDistributor(ABC):
         """Number of decomposed Dimensions"""
         return len(self._glb_shape)
 
+    @cached_property
+    def narrowest(self):
+        """
+        Per decomposed Dimension, the fewest points a nonempty rank holds, as
+        far as a halo exchange reaches past a rank. An exchange sends as much
+        as the halo, the halo just received included, so a halo `w` points
+        wide takes `1 + (w - 1) // narrowest` rounds to be up to date. The
+        largest int if a single rank holds any, as there is no rank to cross.
+        """
+        ret = {}
+        for d in self.dimensions:
+            sizes = [len(i) for i in self.decomposition[d] if len(i) > 0]
+            ret[d] = min(sizes) if len(sizes) > 1 else INT_MAX
+        return frozendict(ret)
+
     def exchange_rounds(self, dim, width):
         """
-        The halo exchanges along `dim` for a halo `width` points wide to be
-        up to date. One, unless a rank holds fewer points than the halo: an
-        exchange sends as much as the halo, the halo just received included,
-        so that each one reaches a rank further.
+        The rounds of halo exchanges along `dim` for a halo `width` points
+        wide to be up to date, see `narrowest`.
         """
         if dim not in self.dimensions or width <= 0:
             return 1
-        sizes = [len(i) for i in self.decomposition[dim] if len(i) > 0]
-        if len(sizes) < 2:
-            return 1
-        return -(-width // min(sizes))
+        return 1 + (width - 1) // self.narrowest[dim]
 
     def glb_to_loc(self, dim, *args, strict=True):
         """
@@ -355,7 +368,7 @@ class DenseDistributor(AbstractDistributor):
         A CompositeObject describing the calling MPI rank's neighborhood
         in the decomposed grid.
         """
-        return MPINeighborhood(self.neighborhood)
+        return MPINeighborhood(self.neighborhood, self.dimensions)
 
 
 class Distributor(DenseDistributor):
@@ -808,7 +821,7 @@ class SubDistributor(DenseDistributor):
         # name. E.g., `nb_x0_7` for `{x: ('middle', 0, 7), y: y}`
         name = ''.join(f'_{d.root.name}{d.ltkn.value}_{d.rtkn.value}'
                        for d in self.dimensions if d.is_Sub)
-        return MPINeighborhood(self.neighborhood, name=f'nb{name}')
+        return MPINeighborhood(self.neighborhood, self.dimensions, name=f'nb{name}')
 
     @cached_property
     def rank_populated(self):
@@ -956,15 +969,24 @@ class MPICommObject(Object):
 
 class MPINeighborhood(CompositeObject):
 
-    __rargs__ = ('neighborhood',)
+    """
+    The ranks of the neighbors of the calling MPI rank and, for each of the
+    decomposed `dimensions`, a field for the `narrowest` rank, its value
+    supplied with the arguments by the distributor in use, to size the halo
+    exchanges at runtime.
+    """
+
+    __rargs__ = ('neighborhood', 'dimensions')
     __rkwargs__ = ('name',)
 
-    def __init__(self, neighborhood, name='nb'):
+    def __init__(self, neighborhood, dimensions, name='nb'):
         self._neighborhood = neighborhood
+        self._dimensions = tuple(dimensions)
 
         self._entries = [i for i in neighborhood if isinstance(i, tuple)]
 
         fields = [(''.join(j.name[0] for j in i), c_int) for i in self.entries]
+        fields += [(self.narrowest_field(d), c_int) for d in self.dimensions]
         super().__init__(name, 'neighborhood', fields)
 
     @property
@@ -974,6 +996,20 @@ class MPINeighborhood(CompositeObject):
     @property
     def neighborhood(self):
         return self._neighborhood
+
+    @property
+    def dimensions(self):
+        return self._dimensions
+
+    @property
+    def rank_fields(self):
+        """The fields holding the ranks of the neighbors."""
+        return self.fields[:len(self.entries)]
+
+    @staticmethod
+    def narrowest_field(dim):
+        """The field holding the `narrowest` rank along `dim`."""
+        return f'n{dim.root.name}'
 
     @cached_property
     def face_neighbors(self):
@@ -1001,18 +1037,29 @@ class MPINeighborhood(CompositeObject):
         return make_struct(self.pname, ((ctypes_to_cstr(i), ', '.join(j))
                                         for i, j in groups))
 
-    def _arg_defaults(self):
+    def _arg_defaults(self, narrowest):
+        """
+        The values, `narrowest` the `Distributor.narrowest` of the
+        decomposition in use.
+        """
         values = super()._arg_defaults()
-        for name, i in zip(self.fields, self.entries, strict=True):
+        for name, i in zip(self.rank_fields, self.entries, strict=True):
             setattr(values[self.name]._obj, name, self.neighborhood[i])
+        for d, v in narrowest.items():
+            setattr(values[self.name]._obj, self.narrowest_field(d), v)
         return values
 
-    def _arg_values(self, *args, **kwargs):
+    def _arg_values(self, *args, narrowest=None, grid=None, **kwargs):
         # Use `nb` as provided by the (possibly overriding) Grid or SubDomain.
         # E.g., an override may be defined on a new Grid
         if self.name in kwargs.get('args', {}):
             return {}
-        return self._arg_defaults()
+        if narrowest is None:
+            if grid is None:
+                raise ValueError(f"`{self.name}` needs the `narrowest` ranks of "
+                                 "the decomposition in use, or its Grid")
+            narrowest = grid.distributor.narrowest
+        return self._arg_defaults(narrowest)
 
 
 class CustomTopology(DimensionTuple):
