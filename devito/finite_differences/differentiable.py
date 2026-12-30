@@ -1567,15 +1567,20 @@ class diffify:
 
     def _doit(obj, args=None):
         cls = diffify._cls(obj)
-        args = args or obj.args
 
         if cls is obj.__class__:
+            args = args or obj.args
+
             # Try to just update the args if possible (Add, Mul)
             try:
                 return obj._new_rawargs(*args, is_commutative=obj.is_commutative)
             # Or just return the object (Float, Symbol, Function, ...)
             except AttributeError:
                 return obj
+
+        # The args of a SymPy object may be SymPy objects too. E.g., SymPy
+        # rebuilds `2*f**2 + 1.` as `Add(Mul(2, Pow(f, 2)), 1.)`
+        args = args or [diffify._doit(i) for i in obj.args]
 
         # Create object directly from args, avoid any rebuild
         return cls(*args, evaluate=False)
