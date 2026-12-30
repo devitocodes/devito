@@ -482,7 +482,9 @@ class Cast(UnaryOp):
             return dtype, stars
 
     def _hashable_content(self):
-        return super()._hashable_content() + (self._stars,)
+        return super()._hashable_content() + (
+            self._dtype, self._stars, self._reinterpret
+        )
 
     func = Pickable._rebuild
 
