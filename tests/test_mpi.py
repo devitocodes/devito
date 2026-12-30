@@ -1,3 +1,4 @@
+import ctypes
 import pickle
 from functools import cached_property
 
@@ -13,6 +14,7 @@ from devito import (
     generic_derivative, grad, inner, norm, solve, switchconfig
 )
 from devito.arch.compiler import OneapiCompiler
+from devito.data.allocators import PosixAllocator
 from devito.data import LEFT, RIGHT
 from devito.exceptions import InvalidArgument, mpi_raise
 from devito.ir import Cluster, Interval, IterationSpace
@@ -637,6 +639,160 @@ class TestFunction:
             MPI.Finalize()
 
 
+class NaNAllocator(PosixAllocator):
+
+    """Hand out memory full of NaN, as reused memory may hold."""
+
+    def _alloc_C_libcall(self, size, ctype):
+        pointer, memfree_args = super()._alloc_C_libcall(size, ctype)
+        ctypes.memset(pointer, 0xff, size*ctypes.sizeof(ctype))
+        return pointer, memfree_args
+
+
+class NarrowLeft(SubDomain):
+
+    """A left slab along `axis`, spanning three of four narrow ranks."""
+
+    name = 'narrowleft'
+
+    def __init__(self, axis, **kwargs):
+        self.axis = axis
+        super().__init__(**kwargs)
+
+    def define(self, dimensions):
+        return {d: ('left', 20) if i == self.axis else d
+                for i, d in enumerate(dimensions)}
+
+
+ALL_MODES = ('basic', 'diag', 'diag2', 'overlap', 'overlap2', 'full')
+
+
+def narrow_flux(c, u):
+    """A nested derivative, reading as far as the halo of `u`."""
+    return sum((c*u.diff(d)).diff(d) for d in u.grid.dimensions)
+
+
+def narrow_run(shape, kwargs, allocator=None):
+    """
+    A plain stencil, a nested derivative, a nested derivative on a SubDomain
+    and an increment, reading up to twice the 7- or 6-point ranks of `shape`.
+    """
+    # Unit spacing, for a stable update
+    extent = tuple(i - 1. for i in shape)
+    grid = Grid(shape=shape, extent=extent, dtype=np.float64, **kwargs)
+    rng = np.random.default_rng(0)
+    c = Function(name='c', grid=grid, space_order=8, allocator=allocator)
+    c.data[:] = 0.5 + 0.3*rng.random(shape)
+    fields = [TimeFunction(name=f'u{i}', grid=grid, space_order=8,
+                           allocator=allocator) for i in range(3)]
+    for u in fields:
+        u.data[0] = rng.standard_normal(shape)
+
+    plain, nested, side = fields
+    acc = Function(name='acc', grid=grid, space_order=8, allocator=allocator)
+    eqns = [Eq(plain.forward, plain + 0.1*plain.laplace),
+            Eq(nested.forward, nested + 0.1*narrow_flux(c, nested)),
+            Eq(side.forward, side + 0.1*narrow_flux(c, side),
+               subdomain=NarrowLeft(shape.index(max(shape)), grid=grid)),
+            Inc(acc, narrow_flux(c, nested))]
+    Operator(eqns)(time_M=4)
+    return grid, [f.data_gather() for f in (*fields, acc)]
+
+
+def assert_as_serial(distributed, serial):
+    """
+    As serial to a few ulps: along the innermost Dimension, the local extent
+    changes the vector remainder loops and so the rounding, a missing halo
+    point costs orders more.
+    """
+    if MPI.COMM_WORLD.rank == 0:
+        for i, j in zip(distributed, serial, strict=True):
+            assert np.allclose(i, j, rtol=0, atol=8*np.finfo(j.dtype).eps*abs(j).max())
+
+
+class TestNarrowRanks:
+
+    """Ranks narrower than the halo, which an exchange alone does not cross."""
+
+    @pytest.mark.parallel(mode=[(4, m) for m in ALL_MODES])
+    @pytest.mark.parametrize('shape, topology', [
+        ((26, 12), (4, 1)), ((12, 26), (1, 4)),
+        ((26, 8, 8), (4, 1, 1)), ((8, 26, 8), (1, 4, 1)), ((8, 8, 26), (1, 1, 4))
+    ])
+    def test_stencils(self, shape, topology, mode):
+        """Ranks of 7 and 6 points, a halo of 8: as serial."""
+        grid, distributed = narrow_run(shape, {'topology': topology})
+        assert min(len(i) for i in grid.distributor.glb_numb) < 8
+        _, serial = narrow_run(shape, {'comm': MPI.COMM_SELF})
+        assert_as_serial(distributed, serial)
+
+    @pytest.mark.parallel(mode=[(4, 'basic'), (4, 'overlap2')])
+    def test_uninitialized_halo(self, mode):
+        """
+        A rank narrower than the halo sends on part of its own halo, which
+        must start zeroed whatever memory it is allocated.
+        """
+        shape = (26, 12)
+        _, distributed = narrow_run(shape, {'topology': (4, 1)}, NaNAllocator())
+        _, serial = narrow_run(shape, {'comm': MPI.COMM_SELF})
+        assert_as_serial(distributed, serial)
+
+        grid = Grid(shape=shape, topology=(4, 1))
+        f = Function(name='f', grid=grid, space_order=8, allocator=NaNAllocator())
+        assert np.all(f.data == 0)
+        assert np.all(f._data.view(np.ndarray) == 0)
+
+    @pytest.mark.parallel(mode=[(4, 'overlap')])
+    def test_regions(self, mode):
+        """
+        The CORE of a rank narrower than OWNED is empty, the OWNED regions
+        partition the DOMAIN, not to compute a point twice, and all are within
+        a point of it, as the loops over a SubDimension and the CIRE halo of
+        the temporaries start from either bound.
+        """
+        grid = Grid(shape=(26,), topology=(4,))
+        x, = grid.dimensions
+        f = Function(name='f', grid=grid, space_order=8)
+        eq = LoweredEq(Eq(f[x], f[x-8] + f[x+8]))
+        hs = HaloScheme([eq], eq.ispace)
+
+        regions = (hs.omapper.core,) + tuple(r for _, r in hs.omapper.owned)
+        region = MPIRegion('reg', 'region', (x,), regions)
+        x_M = grid.distributor.shape[0] - 1
+        region._arg_values(args=ArgumentsMap({'x_m': 0, 'x_M': x_M}, grid, None))
+
+        core = region.value[0]
+        assert core.x_m > core.x_M
+        for r in region.value:
+            assert 0 <= r.x_m <= x_M + 1
+            assert -1 <= r.x_M <= x_M
+
+        points = [i for r in region.value[1:] for i in range(r.x_m, r.x_M + 1)]
+        assert sorted(points) == list(range(x_M + 1))
+
+    @pytest.mark.parallel(mode=4)
+    def test_data_with_halo(self, mode):
+        """
+        `data_with_halo` is partitioned as its Decomposition, the halo past
+        the domain held by the edge ranks alone, and the halo exchange fills
+        the rest across narrow ranks.
+        """
+        n, halo = 26, 8
+        grid = Grid(shape=(n, 12), topology=(4, 1))
+        f = Function(name='f', grid=grid, space_order=halo)
+        glb = np.repeat(np.arange(n + 2*halo, dtype=f.dtype)[:, None], 12 + 2*halo,
+                        axis=1)
+        f.data_with_halo[:] = glb
+
+        rows = grid.distributor.glb_numb[0]
+        start = rows[0] + halo*(rows[0] > 0)
+        stop = rows[-1] + halo + 1 + halo*(rows[-1] == n - 1)
+        assert np.array_equal(np.asarray(f.data_ro_with_halo), glb[start:stop])
+
+        # Accessed to write, it exchanges the halo first
+        assert np.array_equal(f._data_with_inhalo, glb[rows[0]:rows[-1] + 2*halo + 1])
+
+
 class TestSparseFunction:
 
     @pytest.mark.parallel(mode=4)
@@ -1010,6 +1166,35 @@ class TestSparseFunction:
 
 
 class TestOperatorSimple:
+
+    @pytest.mark.parallel(mode=[2, 4])
+    @pytest.mark.parametrize('side', ['left', 'right'])
+    def test_subdomain_side_spanning_ranks(self, side, mode):
+        """
+        A left or right SubDomain spanning ranks exchanges the halos its
+        stencils read across them.
+        """
+        class Side(SubDomain):
+            name = 'side'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: (side, 13), y: ('middle', 4, 4)}
+
+        results = []
+        for kwargs in ({'topology': (mode, 1)}, {'comm': MPI.COMM_SELF}):
+            grid = Grid(shape=(32, 16), dtype=np.float64, **kwargs)
+            region = Side(grid=grid)
+            u = TimeFunction(name='u', grid=grid, space_order=8)
+            psi = TimeFunction(name='psi', grid=grid, space_order=8)
+            u.data[:] = np.random.default_rng(0).random(u.shape_global)
+            Operator([Eq(psi.forward, 0.5*psi + u.dx, subdomain=region),
+                      Eq(u.forward, u + 0.1*psi.forward.dx, subdomain=region)])(
+                          time_M=1)
+            results.append(u.data_gather())
+
+        if MPI.COMM_WORLD.rank == 0:
+            assert np.allclose(results[0], results[1], rtol=0, atol=1e-12)
 
     @pytest.mark.parallel(mode=[2, 4, 8])
     def test_trivial_eq_1d(self, mode):

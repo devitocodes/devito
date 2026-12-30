@@ -187,6 +187,20 @@ class AbstractDistributor(ABC):
         """Number of decomposed Dimensions"""
         return len(self._glb_shape)
 
+    def exchange_rounds(self, dim, width):
+        """
+        The halo exchanges along `dim` for a halo `width` points wide to be
+        up to date. One, unless a rank holds fewer points than the halo: an
+        exchange sends as much as the halo, the halo just received included,
+        so that each one reaches a rank further.
+        """
+        if dim not in self.dimensions or width <= 0:
+            return 1
+        sizes = [len(i) for i in self.decomposition[dim] if len(i) > 0]
+        if len(sizes) < 2:
+            return 1
+        return -(-width // min(sizes))
+
     def glb_to_loc(self, dim, *args, strict=True):
         """
         Convert a global index into a relative (default) or absolute local index.

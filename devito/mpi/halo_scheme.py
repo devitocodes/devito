@@ -300,7 +300,7 @@ class HaloScheme:
 
             [(((d, CORE, CENTER),), {d: (d_m + 4, d_M - 4)}),
              (((d, OWNED, LEFT),), {d: (d_m, min(d_m + 3, d_M))}),
-             (((d, OWNED, RIGHT),), {d: (max(d_M - 3, d_m), d_M)})]
+             (((d, OWNED, RIGHT),), {d: (max(d_M - 3, d_m + 4), d_M)})]
 
         In presence of SubDomains (or, more generally, iteration over SubDimensions),
         the "true" DOMAIN is actually smaller. For example, consider again the
@@ -324,7 +324,7 @@ class HaloScheme:
              (((d, OWNED, LEFT),), {d: (d_m, min(d_m + 3, d_M - nr)),
                                     nl: (nl,),
                                     nr: (0,)}),
-             (((d, OWNED, RIGHT),), {d: (max(d_M - 3, d_m + nl), d_M),
+             (((d, OWNED, RIGHT),), {d: (max(d_M - 3, d_m + nl, d_m + 4), d_M),
                                      nl: (0,),
                                      nr: (nr,)})]
 
@@ -364,20 +364,23 @@ class HaloScheme:
                the SubDomain and should be updated. We again instantiate the iteration
                regions and obtain:
 
-                - (CORE, CENTER): {d: (d_m + 4, d_M - 4), nl: (0,), nr: (0,)}, so
-                  the min point is ``d_m + 4 = 4``, while the max point is
-                  ``d_M - 4 = -3``, which implies zero iterations in this region.
+                - (CORE, CENTER): {d: (min(d_m + 4, d_M + 1), max(d_M - 4, d_m - 1)),
+                  nl: (0,), nr: (0,)}, so the min point is ``d_M + 1 = 2``, while
+                  the max point is ``d_m - 1 = -1``, which implies zero iterations
+                  in this region, from bounds within a point of the DOMAIN.
 
                 - (OWNED, LEFT): {d: (d_m, min(d_m + 3, d_M - nr)), nl: (1,), nr: (0,)},
                   so the min point is ``d_m + 1 = 1``, while the max point is
                   ``min(d_m + 3, d_M - nr) = min(3, 1) = 1``, which implies that there
                   is exactly one point in this region.
 
-                - (OWNED, RIGHT): {d: (max(d_M - 3, d_m + nl), d_M), nl: (0,), nr: (0,)},
-                  so the min point is ``max(d_M - 3, d_m + nl) = max(-2, 1) = 1``, while
-                  the max point is ``d_M = 1``, which implies that there is exactly one
-                  point in this region, and this point is redundantly computed as it's
-                  logically the same as that in the (OWNED, LEFT) region.
+                - (OWNED, RIGHT): {d: (max(d_M - 3, d_m + nl, d_m + 4), d_M),
+                  nl: (0,), nr: (0,)}, so the min point is
+                  ``max(d_M - 3, d_m + nl, d_m + 4) = max(-2, 1, 4) = 4``, within a
+                  point of the DOMAIN ``d_M + 1 = 2``, while the max point is
+                  ``d_M = 1``, which implies zero iterations in this region: it
+                  starts after the (OWNED, LEFT) region, which already has the
+                  point, not to compute it twice.
         """
         owned_size = {
             d: (left * HasNeighbor(d.root.symbolic_min),
@@ -401,9 +404,12 @@ class HaloScheme:
                 if s is CENTER:
                     where.append((d, CORE, s))
 
+                    # Within a point of the DOMAIN even if empty, as a rank
+                    # narrower than OWNED, since the loops over a SubDimension
+                    # or extended by the CIRE halo start from either bound
                     mapper[d] = (
-                        d.symbolic_min + osl,
-                        d.symbolic_max - osr
+                        Min(d.symbolic_min + osl, d.symbolic_max + 1),
+                        Max(d.symbolic_max - osr, d.symbolic_min - 1)
                     )
 
                     if nl != 0:
@@ -423,10 +429,12 @@ class HaloScheme:
                             mapper[nl] = (nl,)
                             mapper[nr] = (0,)
                     else:
-                        mapper[d] = (
-                            Max(d.symbolic_max - osr + 1, d.symbolic_min + nl),
-                            d.symbolic_max
-                        )
+                        # After the LEFT OWNED, if they meet on a rank
+                        # narrower than both, not to compute a point twice, but
+                        # within a point of the DOMAIN, as the CORE
+                        start = Max(d.symbolic_max - osr + 1, d.symbolic_min + nl,
+                                    d.symbolic_min + osl)
+                        mapper[d] = (Min(start, d.symbolic_max + 1), d.symbolic_max)
 
                         if nr != 0:
                             mapper[nl] = (0,)

@@ -36,6 +36,16 @@ MPI_COMM_NULL = Macro('MPI_COMM_NULL')
 MPI_PROC_NULL = Macro('MPI_PROC_NULL')
 
 
+def exchange_rounds(f, dims):
+    """
+    The halo exchanges of `f` along any of `dims` for its halo to be up to
+    date: more than one if a rank is narrower than the halo.
+    """
+    distributor = f.grid.distributor
+    return max([distributor.exchange_rounds(d, max(f._size_halo[d])) for d in dims],
+               default=1)
+
+
 class HaloExchangeBuilder:
 
     """
@@ -349,7 +359,7 @@ class BasicHaloExchangeBuilder(HaloExchangeBuilder):
         gather = self._make_copy(f, hse, key)
         wait = self._make_wait(f, hse, key, msg=msg)
         scatter = self._make_copy(f, hse, key, swap=True)
-        haloupdate = self._make_haloupdate(f, hse, key, sendrecv, msg=msg)
+        haloupdate = self._make_haloupdate(f, hse, key, sendrecv, wait=wait, msg=msg)
         halowait = self._make_halowait(f, hse, key, wait, msg=msg)
 
         self._efuncs.append(haloupdate)
@@ -465,7 +475,7 @@ class BasicHaloExchangeBuilder(HaloExchangeBuilder):
         args = list(args[0].handles) + flatten(args[1:])
         return Call(name, args)
 
-    def _make_haloupdate(self, f, hse, key, sendrecv, **kwargs):
+    def _make_haloupdate(self, f, hse, key, sendrecv, wait=None, **kwargs):
         distributor = f.grid.distributor
         nb = distributor._obj_neighborhood
         comm = distributor._obj_comm
@@ -500,19 +510,22 @@ class BasicHaloExchangeBuilder(HaloExchangeBuilder):
             name = ''.join('l' if i is d else 'c' for i in distributor.dimensions)
             lpeer = FieldFromPointer(name, nb)
 
+            exchange = []
             if (d, LEFT) in hse.halos:
                 # Sending to left, receiving from right
                 lsizes, lofs = mapper[(d, LEFT, OWNED)]
                 rsizes, rofs = mapper[(d, RIGHT, HALO)]
                 args = [f, lsizes, lofs, rofs, rpeer, lpeer, comm]
-                body.append(self._call_sendrecv(sendrecv.name, *args, **kwargs))
+                exchange.append(self._call_sendrecv(sendrecv.name, *args, **kwargs))
 
             if (d, RIGHT) in hse.halos:
                 # Sending to right, receiving from left
                 rsizes, rofs = mapper[(d, RIGHT, OWNED)]
                 lsizes, lofs = mapper[(d, LEFT, HALO)]
                 args = [f, rsizes, rofs, lofs, lpeer, rpeer, comm]
-                body.append(self._call_sendrecv(sendrecv.name, *args, **kwargs))
+                exchange.append(self._call_sendrecv(sendrecv.name, *args, **kwargs))
+
+            body.extend(exchange * exchange_rounds(f, [d]))
 
         iet = List(body=body)
 
@@ -575,7 +588,24 @@ class DiagHaloExchangeBuilder(BasicHaloExchangeBuilder):
         compute()
     """
 
-    def _make_haloupdate(self, f, hse, key, sendrecv, **kwargs):
+    def _make_haloupdate(self, f, hse, key, sendrecv, wait=None, **kwargs):
+        distributor = f.grid.distributor
+        comm = distributor._obj_comm
+        fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
+
+        body = self._make_exchanges(f, hse, sendrecv, **kwargs)
+        # Repeated, if a rank is narrower than the halo, each round reaching
+        # a rank further
+        rounds = exchange_rounds(f, [d for d in f.dimensions if d not in fixed])
+        iet = List(body=body * rounds)
+
+        parameters = list(f.handles) + [comm, distributor._obj_neighborhood]
+        parameters += list(fixed.values())
+
+        return HaloUpdate(f'haloupdate{key}', iet, parameters)
+
+    def _make_exchanges(self, f, hse, sendrecv, **kwargs):
+        """The Calls to `sendrecv` of a round, one per neighbor."""
         distributor = f.grid.distributor
         nb = distributor._obj_neighborhood
         comm = distributor._obj_comm
@@ -606,11 +636,7 @@ class DiagHaloExchangeBuilder(BasicHaloExchangeBuilder):
             body.append(self._call_sendrecv(sendrecv.name, f, sizes, ofsg, ofss,
                                             fromrank, torank, comm, **kwargs))
 
-        iet = List(body=body)
-
-        parameters = list(f.handles) + [comm, nb] + list(fixed.values())
-
-        return HaloUpdate(f'haloupdate{key}', iet, parameters)
+        return body
 
 
 class ComputeCall(ElementalCall):
@@ -699,10 +725,23 @@ class OverlapHaloExchangeBuilder(DiagHaloExchangeBuilder):
         msg = Byref(IndexedPointer(msg, haloid))
         return Call(name, list(f.handles) + ofsg + [fromrank, torank, comm, msg])
 
-    def _make_haloupdate(self, f, hse, key, sendrecv, msg=None):
-        iet = super()._make_haloupdate(f, hse, key, sendrecv, msg=msg)
-        iet = iet._rebuild(parameters=iet.parameters + (msg,))
-        return iet
+    def _make_haloupdate(self, f, hse, key, sendrecv, wait=None, msg=None):
+        distributor = f.grid.distributor
+        fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
+
+        # All rounds but the last are completed here, the last by `halowait`
+        rounds = exchange_rounds(f, [d for d in f.dimensions if d not in fixed])
+        body = []
+        for _ in range(rounds - 1):
+            body.extend(self._make_exchanges(f, hse, sendrecv, msg=msg))
+            body.extend(self._make_waits(f, hse, wait, msg))
+        body.extend(self._make_exchanges(f, hse, sendrecv, msg=msg))
+
+        parameters = list(f.handles) + [distributor._obj_comm,
+                                        distributor._obj_neighborhood]
+        parameters += list(fixed.values()) + [msg]
+
+        return HaloUpdate(f'haloupdate{key}', List(body=body), parameters)
 
     def _call_haloupdate(self, name, f, hse, msg):
         call = super()._call_haloupdate(name, f, hse)
@@ -761,6 +800,18 @@ class OverlapHaloExchangeBuilder(DiagHaloExchangeBuilder):
 
         fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
 
+        iet = List(body=self._make_waits(f, hse, wait, msg))
+
+        parameters = list(f.handles) + list(fixed.values()) + [nb, msg]
+
+        return HaloWait(f'halowait{key}', iet, parameters)
+
+    def _make_waits(self, f, hse, wait, msg):
+        """The Calls to `wait` completing a round, one per neighbor."""
+        nb = f.grid.distributor._obj_neighborhood
+
+        fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
+
         # Only retain the halos required by the Diag scheme
         # Note: `sorted` is only for deterministic code generation
         halos = sorted(i for i in hse.halos if isinstance(i.dim, tuple))
@@ -777,11 +828,7 @@ class OverlapHaloExchangeBuilder(DiagHaloExchangeBuilder):
             arguments = list(f.handles) + ofss + [fromrank, msgi]
             body.append(Call(wait.name, arguments))
 
-        iet = List(body=body)
-
-        parameters = list(f.handles) + list(fixed.values()) + [nb, msg]
-
-        return HaloWait(f'halowait{key}', iet, parameters)
+        return body
 
     def _call_halowait(self, name, f, hse, msg):
         nb = f.grid.distributor._obj_neighborhood
@@ -831,7 +878,25 @@ class Overlap2HaloExchangeBuilder(OverlapHaloExchangeBuilder):
     def _call_sendrecv(self, *args):
         return
 
-    def _make_haloupdate(self, f, hse, key, *args, msg=None):
+    def _make_haloupdate(self, f, hse, key, *args, msg=None, **kwargs):
+        comm = f.grid.distributor._obj_comm
+
+        fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
+
+        # All rounds but the last are completed here, the last by `halowait`
+        rounds = exchange_rounds(f, [d for d in f.dimensions if d not in fixed])
+        body = []
+        for _ in range(rounds - 1):
+            body.extend([self._make_posts(f, hse, key, msg),
+                         self._make_completions(f, hse, key, msg)])
+        body.append(self._make_posts(f, hse, key, msg))
+
+        ncomms = Symbol(name='ncomms')
+        parameters = f.handles + (comm, msg, ncomms) + tuple(fixed.values())
+        return HaloUpdate(f'haloupdate{key}', List(body=body), parameters)
+
+    def _make_posts(self, f, hse, key, msg):
+        """The Irecvs and Isends of a round, over all neighbors."""
         fcast = cast(f.c0.dtype, '*')
         comm = f.grid.distributor._obj_comm
 
@@ -873,9 +938,7 @@ class Overlap2HaloExchangeBuilder(OverlapHaloExchangeBuilder):
 
         # The -1 below is because an Iteration, by default, generates <=
         ncomms = Symbol(name='ncomms')
-        iet = Iteration([recv, gather, send], dim, ncomms - 1)
-        parameters = f.handles + (comm, msg, ncomms) + tuple(fixed.values())
-        return HaloUpdate(f'haloupdate{key}', iet, parameters)
+        return Iteration([recv, gather, send], dim, ncomms - 1)
 
     def _call_haloupdate(self, name, f, hse, msg):
         comm = f.grid.distributor._obj_comm
@@ -883,6 +946,15 @@ class Overlap2HaloExchangeBuilder(OverlapHaloExchangeBuilder):
         return HaloUpdateCall(name, args)
 
     def _make_halowait(self, f, hse, key, *args, msg=None):
+        fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
+
+        iet = self._make_completions(f, hse, key, msg)
+        ncomms = Symbol(name='ncomms')
+        parameters = f.handles + tuple(fixed.values()) + (msg, ncomms)
+        return HaloWait(f'halowait{key}', iet, parameters)
+
+    def _make_completions(self, f, hse, key, msg):
+        """The waits and scatters completing a round, over all neighbors."""
         fcast = cast(f.c0.dtype, '*')
 
         fixed = {d: Symbol(name=f"o{d.root}") for d in hse.loc_indices}
@@ -918,9 +990,7 @@ class Overlap2HaloExchangeBuilder(OverlapHaloExchangeBuilder):
 
         # The -1 below is because an Iteration, by default, generates <=
         ncomms = Symbol(name='ncomms')
-        iet = Iteration([waitsend, waitrecv, scatter], dim, ncomms - 1)
-        parameters = f.handles + tuple(fixed.values()) + (msg, ncomms)
-        return HaloWait(f'halowait{key}', iet, parameters)
+        return Iteration([waitsend, waitrecv, scatter], dim, ncomms - 1)
 
     def _call_halowait(self, name, f, hse, msg):
         args = f.handles + tuple(hse.loc_indices.values()) + (msg, msg.npeers)

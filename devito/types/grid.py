@@ -866,7 +866,11 @@ class SubDomain(AbstractSubDomain):
                             f"Maximum thickness of dimension {k.name} "
                             f"is {s}, not {thickness}"
                         ) from None
+                    # Local, so free of halo exchanges, unless decomposed: it
+                    # may then span ranks, and its stencils read across them
+                    local = grid.distributor.topology[grid.dimensions.index(k)] == 1
                     sub_dimensions.append(constructor(f'i{k.name}', k, thickness,
+                                                      local=local,
                                                       separated=self.separated))
                     sdshape.append(thickness)
                 else:

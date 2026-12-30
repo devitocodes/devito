@@ -2,7 +2,6 @@ from collections import namedtuple
 from ctypes import POINTER, Structure, byref, c_int, c_ulong, c_void_p, cast
 from functools import cached_property, reduce, wraps
 from operator import mul
-from textwrap import dedent, wrap
 
 import numpy as np
 import sympy
@@ -146,9 +145,14 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
                 # Allocate the actual data object
                 self._create_data()
 
-                # Initialize data
+                # Initialize data, unless it is the user's. All of it, not
+                # only `data_with_halo`: the rest of the halo, filled by
+                # exchanges, is sent on by a rank narrower than the halo, maybe
+                # before it is filled
                 if self._first_touch:
                     assign(self, 0)
+                if not isinstance(self._allocator, DataReference):
+                    self._data.view(np.ndarray).fill(0)
                 if callable(self._initializer):
                     if self._first_touch:
                         warning("`first touch` together with `initializer` causing "
@@ -158,8 +162,6 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
                     except ValueError:
                         # Perhaps user only wants to initialise the physical domain
                         self._initializer(self.data)
-                else:
-                    self.data_with_halo[:] = 0
 
             return func(self)
         return wrapper
@@ -249,7 +251,7 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
         Notes
         -----
         In an MPI context, this is the *local* with_halo region shape.
-        Further, note that the outhalo of inner ranks is typically empty, while
+        Further, note that the outhalo of inner ranks is empty, while
         the outhalo of boundary ranks contains a number of elements depending
         on the rank position in the decomposed grid (corner, side, ...).
         """
@@ -363,52 +365,18 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
             # and inhalo correspond
             return self._size_inhalo
 
+        # Only the rank at the edge of the domain owns the halo past it, as
+        # in `_decomposition_outhalo`, even if a narrower rank reaches it too
         left = [
-            abs(min(i.loc_abs_min-i.glb_min-j, 0))
-            if i and not i.loc_empty else 0
+            j if i and not i.loc_empty and i.loc_abs_min == i.glb_min else 0
             for i, j in zip(self._decomposition, self._size_inhalo.left, strict=True)
         ]
         right = [
-            max(i.loc_abs_max+j-i.glb_max, 0)
-            if i and not i.loc_empty else 0
+            j if i and not i.loc_empty and i.loc_abs_max == i.glb_max else 0
             for i, j in zip(self._decomposition, self._size_inhalo.right, strict=True)
         ]
 
         sizes = tuple(Size(i, j) for i, j in zip(left, right, strict=True))
-
-        if self._distributor.is_parallel and (any(left) or any(right)):
-            try:
-                warning_msg = dedent(f"""
-                    A space order of {self._space_order} and a halo size of
-                    {max(self._size_inhalo)} has been set but the current rank
-                    ({self._distributor.myrank}) has a domain size of only
-                    {min(self.grid.shape_local)}
-                    """)[1:]
-                if not self._distributor.is_boundary_rank:
-                    warning(' '.join(wrap(warning_msg)))
-                else:
-                    left_dist = [
-                        i
-                        for i, d in zip(left, self.dimensions, strict=True)
-                        if d in self._distributor.dimensions
-                    ]
-                    right_dist = [
-                        i
-                        for i, d in zip(right, self.dimensions, strict=True)
-                        if d in self._distributor.dimensions
-                    ]
-                    for i, j, k, l in zip(
-                        left_dist,
-                        right_dist,
-                        self._distributor.mycoords,
-                        self._distributor.topology,
-                        strict=False
-                    ):
-                        if l > 1 and ((j > 0 and k == 0) or (i > 0 and k == l-1)):
-                            warning(' '.join(wrap(warning_msg)))
-                            break
-            except AttributeError:
-                pass
 
         return DimensionTuple(*sizes, getters=self.dimensions, left=left, right=right)
 
@@ -854,7 +822,10 @@ class DiscreteFunction(AbstractFunction, ArgProvider, Differentiable):
         comm_dtype = mpi4py_mapper.get(self.dtype, self.dtype)
 
         for d in self._dist_dimensions:
-            for i in [LEFT, RIGHT]:
+            # Repeated, if a rank is narrower than the halo, each round
+            # reaching a rank further
+            rounds = self._distributor.exchange_rounds(d, max(self._size_halo[d]))
+            for i in [LEFT, RIGHT] * rounds:
                 # Get involved peers
                 dest = neighborhood[d][i]
                 source = neighborhood[d][i.flip()]
