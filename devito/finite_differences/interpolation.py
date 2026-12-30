@@ -21,7 +21,7 @@ def interp_mapper(source, target, dims):
             t = target[d]
         except (KeyError, IndexError):
             continue
-        if s is not t:
+        if s != t:
             mapper[d] = t
     return mapper
 
