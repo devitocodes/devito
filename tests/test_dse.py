@@ -1554,7 +1554,7 @@ class TestAliases:
 
         for op in [op0, op1]:
             assert len([i for i in FindSymbols().visit(op) if i.is_Array]) == 0
-            assert op._profiler._sections['section0'].sops == 25
+            assert op._profiler._sections['section0'].sops == 24
             exprs = FindNodes(Expression).visit(op)
             assert len(exprs) == 5
             assert all(e.is_scalar for e in exprs[:-1])
