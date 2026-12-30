@@ -3434,7 +3434,10 @@ class TestOperatorAdvanced:
         op1 = Operator(eqn, opt=('advanced', {'cire-mingain': 0,
                                               'cire-schedule': 1}))
 
-        assert len([i for i in FindSymbols().visit(op1.body) if i.is_Array]) == 1
+        # One temporary, allocated per thread when blocked
+        symbols = FindSymbols().visit(op1.body)
+        assert len([i for i in symbols if i.is_PointerArray] or
+                   [i for i in symbols if i.is_Array]) == 1
 
         op0(time_M=1)
         u0_norm = norm(u)
@@ -3468,7 +3471,10 @@ class TestOperatorAdvanced:
         op1 = Operator(eqn, opt=('advanced', {'cire-mingain': 0,
                                               'cire-schedule': 1}))
 
-        assert len([i for i in FindSymbols().visit(op1.body) if i.is_Array]) == 1
+        # One temporary, allocated per thread when blocked
+        symbols = FindSymbols().visit(op1.body)
+        assert len([i for i in symbols if i.is_PointerArray] or
+                   [i for i in symbols if i.is_Array]) == 1
 
         op0(time_M=1)
         u0_norm = norm(u)

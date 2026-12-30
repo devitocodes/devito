@@ -409,7 +409,8 @@ class Test1Pass:
 
         # Check code generation
         assert op._profiler._sections['section0'].sops == 127
-        assert_structure(op, ['t,x,y', 't,x,y,i1', 't,x,y,i1,i0'], 't,x,y,i1,i0')
+        assert_structure(op, ['t,x0_blk0,x,y', 't,x0_blk0,x,y,i1', 't,x0_blk0,x,y,i1,i0'],
+                         't,x0_blk0,x,y,i1,i0')
 
         _ = op.cfunction
 
@@ -434,7 +435,8 @@ class Test1Pass:
 
         # Check code generation
         assert op._profiler._sections['section0'].sops == 133
-        assert_structure(op, ['t,x,y', 't,x,y,i1', 't,x,y,i1,i0'], 't,x,y,i1,i0')
+        assert_structure(op, ['t,x0_blk0,x,y', 't,x0_blk0,x,y,i1', 't,x0_blk0,x,y,i1,i0'],
+                         't,x0_blk0,x,y,i1,i0')
 
         _ = op.cfunction
 
@@ -576,8 +578,10 @@ class Test2Pass:
         xs, ys, zs = get_params(op, 'x0_blk0_size', 'y0_blk0_size', 'z_size')
         arrays = get_arrays(op)
         assert len(arrays) == 2
-        check_array(arrays[0], ((8, 8), (0, 0), (8, 8)), (xs+16, ys, zs+16))
-        check_array(arrays[1], ((8, 8), (0, 0), (8, 8)), (xs+16, ys, zs+16))
+        # Each computed only along the Dimension it is read along: `u.dy` along `x`,
+        # `u.dy2` along `z`, a single column
+        check_array(arrays[0], ((8, 8), (0, 0), (0, 0)), (xs+16, ys, zs))
+        check_array(arrays[1], ((8, 8),), (zs+16,))
 
 
 def tti_sa_eqns(grid):
