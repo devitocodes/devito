@@ -5,7 +5,10 @@ from devito import DefaultDimension, Eq, Function, Grid, Operator, TimeFunction,
 from devito.finite_differences import Derivative
 from devito.finite_differences.differentiable import diff2sympy
 from devito.ir.equations import LoweredEq
+from devito.ir.iet import Expression, FindNodes
+from devito.passes.equations import cancel_reciprocals
 from devito.passes.equations.linearity import _collect_derivatives as collect_derivatives
+from devito.symbolics import retrieve_indexed
 from devito.tools import timed_region
 
 
@@ -204,6 +207,46 @@ class TestCollectDerivatives:
         leq = collect_derivatives([eq])[0]
 
         assert eq == leq
+
+
+class TestCancelReciprocals:
+
+    @pytest.mark.parametrize('expr,expected', [
+        ('(J*u.dx + b*u.dy)/J', 'u.dx + b*u.dy/J'),
+        ('(J*b + J*u.dx + c)/J', 'b + u.dx + c/J'),
+        ('(J*b + c + u + a)/J', '(J*b + c + u + a)/J'),
+        ('a*(J + b)/J', 'a*(1 + b/J)'),
+        ('((J*u.dx + b)/J).dy', '(u.dx + b/J).dy'),
+    ])
+    def test_cancel(self, expr, expected):
+        grid = Grid(shape=(10, 10))
+        J, a, b, c, u = [Function(name=n, grid=grid, space_order=4) for n in 'Jabcu']
+        namespace = {'J': J, 'a': a, 'b': b, 'c': c, 'u': u}
+
+        with timed_region('x'):
+            leq = cancel_reciprocals([Eq(u, eval(expr, namespace))])[0]
+
+        assert leq.rhs == eval(expected, namespace)
+
+    def test_operator(self):
+        grid = Grid(shape=(16, 16))
+        J, b, u, v = [Function(name=n, grid=grid, space_order=4) for n in 'Jbuv']
+        rng = np.random.default_rng(0)
+        for f in (b, u):
+            f.data[:] = rng.random(f.shape)
+        J.data[:] = 1 + rng.random(J.shape)
+
+        eq = Eq(v, (J*u.dx + b*u.dy)/J)
+        op = Operator(eq)
+        op()
+        # `J` is read once, by the term it does not cancel with
+        reads = [i for e in FindNodes(Expression).visit(op)
+                 for i in retrieve_indexed(e.expr) if i.function is J]
+        assert len(reads) == 1
+
+        expected = Function(name='expected', grid=grid, space_order=4)
+        Operator(Eq(expected, u.dx + b*u.dy/J))()
+        assert np.allclose(v.data, expected.data, rtol=1e-6)
 
 
 class TestLowering:
