@@ -1,5 +1,5 @@
-pip>=9.0.1,<=26.2
-numpy>=1.26,<=2.4.3
+pip>=9.0.1,<=26.3.1
+numpy>=1.26,<=2.5.5
 sympy>=1.12.1,<1.15
 psutil>=5.1.0,<8.0
 py-cpuinfo<10
@@ -7,4 +7,4 @@ cgen>=2020.1,<2026
 codepy>=2019.1,<2025
 multidict<6.3
 anytree>=2.4.3,<=2.13.0
-packaging<26.4
+packaging<26.5
