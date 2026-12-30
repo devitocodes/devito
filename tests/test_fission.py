@@ -235,3 +235,56 @@ def test_buffer1_v1():
         ['t,x0_blk0,y0_blk0,x,y,z', 't,x1_blk0,y1_blk0,x,y,z'],
         'tx0_blk0y0_blk0xyzx1_blk0y1_blk0xyz'
     )
+
+
+class TestFissionWrites:
+
+    def test_independent(self):
+        """Functions sharing at most temporaries of what they read split."""
+        grid = Grid((16, 16, 16))
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        v = TimeFunction(name='v', grid=grid, space_order=4)
+        w = TimeFunction(name='w', grid=grid, space_order=4)
+        u.data[:] = np.random.default_rng(0).random(u.shape)
+        eqs = [Eq(v.forward, u.dx + v), Eq(w.forward, u.dy + w)]
+
+        results = []
+        for fission in (False, True):
+            v.data[:] = 0
+            w.data[:] = 0
+            op = Operator(eqs, opt=('advanced', {'fission-writes': fission}))
+            op(time_M=1)
+            results.append((op, v.data.copy(), w.data.copy()))
+
+        assert str(results[1][0]).count('for (int z') == \
+            2*str(results[0][0]).count('for (int z')
+        for a, b in zip(results[0][1:], results[1][1:], strict=True):
+            assert np.allclose(a, b, rtol=1e-5, atol=1e-5*np.abs(a).max())
+
+    def test_shared(self):
+        """Functions sharing a temporary that reads arrays they do not stay fused."""
+        grid = Grid((16, 16, 16))
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        v = TimeFunction(name='v', grid=grid, space_order=4)
+        w = TimeFunction(name='w', grid=grid, space_order=4)
+        b = Function(name='b', grid=grid)
+        c = Function(name='c', grid=grid)
+        shared = (b*c + 1)/(b + c)
+        eqs = [Eq(v.forward, shared*u + v), Eq(w.forward, shared*u.dy + w)]
+
+        fused = Operator(eqs)
+        op = Operator(eqs, opt=('advanced', {'fission-writes': True}))
+
+        assert str(op).count('for (int z') == str(fused).count('for (int z')
+
+    def test_dependent(self):
+        """A Function reading another one it is fused with stays fused."""
+        grid = Grid((16, 16, 16))
+        u = TimeFunction(name='u', grid=grid, space_order=4)
+        v = TimeFunction(name='v', grid=grid, space_order=4)
+        eqs = [Eq(u.forward, u.laplace), Eq(v.forward, u.forward + v)]
+
+        fused = Operator(eqs)
+        op = Operator(eqs, opt=('advanced', {'fission-writes': True}))
+
+        assert str(op).count('for (int z') == str(fused).count('for (int z')
