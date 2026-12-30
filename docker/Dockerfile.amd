@@ -50,7 +50,7 @@ RUN cd /tmp/ \
         --disable-examples \
         --disable-assertions \
         --disable-params-check \
-    && make -j ${nproc} \
+    && make -j "$(nproc)" \
     && make install
 
 # Install OpenMPI
@@ -71,7 +71,7 @@ RUN cd /tmp \
         --disable-debug \
         --disable-oshmem \
         --disable-man-pages \
-    && make -j ${nproc} \
+    && make -j "$(nproc)" \
     && make install
 
 # UCX config

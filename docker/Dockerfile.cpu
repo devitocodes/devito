@@ -45,7 +45,7 @@ RUN cd /tmp && mkdir openmpi && \
     mkdir build &&  cd build && \
     ../configure --prefix=/opt/openmpi/ \
                  --enable-mca-no-build=btl-uct --enable-mpi1-compatibility && \
-    make -j ${nproc} && \
+    make -j "$(nproc)" && \
     make install && \
     cd /tmp && rm -rf /tmp/openmpi
 
