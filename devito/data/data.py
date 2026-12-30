@@ -324,7 +324,6 @@ class Data(np.ndarray):
             if self._is_decomposed:
                 # `val` is replicated, `self` is decomposed -> `val` gets decomposed
                 glb_idx = self._normalize_index(glb_idx)
-                glb_idx, val = self._process_args(glb_idx, val)
                 val_idx = [index_dist_to_repl(i, dec) for i, dec in
                            zip(glb_idx, self._decomposition, strict=True)]
                 if NONLOCAL in val_idx:
@@ -339,19 +338,11 @@ class Data(np.ndarray):
                 # * one of them is 1
                 # Conceptually, below we apply the same rule
                 val_idx = val_idx[len(val_idx)-len(val.shape):]
-                processed = []
-                # Handle step size > 1
-                for i, j in zip(glb_idx, val_idx, strict=False):
-                    if isinstance(i, slice) and i.step is not None and i.step > 1 and \
-                            j.stop > j.start:
-                        processed.append(slice(j.start, j.stop, 1))
-                    else:
-                        processed.append(j)
                 # An axis `val` broadcasts along carries the same value for every
                 # rank, so it must be taken whole rather than cut down to this
                 # rank's share of the destination
                 val_idx = tuple(slice(None) if n == 1 else j
-                                for j, n in zip(processed, val.shape, strict=True))
+                                for j, n in zip(val_idx, val.shape, strict=True))
             elif is_windowed(val):
                 # Read all of it, there is no decomposition to restrict it to
                 val_idx = tuple(slice(0, s) for s in val.shape)

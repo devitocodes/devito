@@ -75,11 +75,12 @@ def index_dist_to_repl(idx, decomposition):
     if decomposition is None:
         return PROJECTED if is_integer(idx) else slice(None)
 
-    # Derive shift value
     if isinstance(idx, slice):
-        value = idx.start if idx.step is None or idx.step >= 0 else idx.stop
-    else:
-        value = idx
+        # The part of the replicated array that lands on the local subdomain
+        return decomposition.owned_positions(idx)
+
+    # Derive shift value
+    value = idx
     if value is None:
         value = 0
     elif not is_integer(value):
@@ -99,10 +100,6 @@ def index_dist_to_repl(idx, decomposition):
         return [i - value for i in idx]
     elif isinstance(idx, np.ndarray):
         return idx - value
-    elif isinstance(idx, slice):
-        if idx.step is not None and idx.step < 0 and idx.stop is None:
-            return slice(idx.start - value, None, idx.step)
-        return slice(idx.start - value, idx.stop - value, idx.step)
     else:
         raise ValueError(f"Cannot apply shift to type `{type(idx)}`")
 

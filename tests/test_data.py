@@ -6,7 +6,7 @@ import pytest
 from devito import (  # noqa
     ALLOC_ALIGNED, ALLOC_GUARD, Dimension, Eq, Function, Grid, Operator,
     PrecomputedSparseFunction, PrecomputedSparseTimeFunction, SparseFunction,
-    SparseTimeFunction, TimeFunction, clear_cache, configuration, switchconfig
+    SparseTimeFunction, SubDomain, TimeFunction, clear_cache, configuration, switchconfig
 )
 from devito.data import LEFT, RIGHT, Decomposition, convert_index, loc_data_idx
 from devito.data.allocators import DataReference, PosixAllocator
@@ -83,6 +83,32 @@ class TestDataBasic:
         u.data[0, :, 0, 0] = dat
         assert (np.array(u.data[0, 3::-1, 0, 0]) == dat[3::-1]).all()
         assert (np.array(u.data[0, 5:1:-1, 0, 0]) == dat[5:1:-1]).all()
+
+    @pytest.mark.parametrize('idx', [
+        (3, slice(None, -1, -1)),
+        (3, slice(5, -1, -1)),
+        (slice(None), slice(7, None, -2)),
+        (slice(9, -4, -2), slice(None)),
+        (slice(1, 6, 3), slice(7, None, -3)),
+        (slice(-10, 5, 3), slice(2, 4)),
+    ])
+    def test_slice_bounds_like_numpy(self, idx):
+        """
+        Slices with a negative step or with bounds beyond either end select the
+        same entries as in NumPy, both when reading and when writing.
+        """
+        grid = Grid(shape=(9, 7))
+        f = Function(name='f', grid=grid)
+        full = np.arange(63, dtype=f.dtype).reshape(9, 7)
+        f.data[:] = full
+        assert np.array_equal(np.asarray(f.data[idx]), full[idx])
+
+        g = Function(name='g', grid=grid)
+        expected = np.zeros_like(full)
+        val = np.arange(expected[idx].size, dtype=f.dtype).reshape(expected[idx].shape)
+        expected[idx] = val + 1
+        g.data[idx] = val + 1
+        assert np.array_equal(np.asarray(g.data), expected)
 
     def test_negative_start(self):
         """Test slicing with a negative start."""
@@ -506,7 +532,7 @@ class TestDecomposition:
 
         # Positive step, start strictly inside the owning subdomain
         assert d0.index_glb_to_loc(slice(2, 12, 2)) == slice(2, 3, 2)   # -> [2]
-        assert d2.index_glb_to_loc(slice(6, 12, 2)) == slice(1, 3, 2)   # -> [6]
+        assert d2.index_glb_to_loc(slice(6, 12, 2)) == slice(1, 2, 2)   # -> [6]
 
         # Negative step, high end (the start) strictly inside the subdomain
         assert d2.index_glb_to_loc(slice(5, 0, -2)) == slice(0, None, -2)   # -> [5]
@@ -1216,6 +1242,78 @@ class TestDataDistributed:
             assert np.all(u.data == [[7, 6], [3, 2]])
         else:
             assert np.all(u.data == [[5, 4], [1, 0]])
+
+    @pytest.mark.parallel(mode=4)
+    def test_setitem_strided(self, mode):
+        """
+        Assigning a replicated array through strided, negative-step or
+        negatively bounded slices writes the same entries as in NumPy.
+        """
+        grid = Grid(shape=(9, 7))
+        indices = [
+            (1, slice(2, 7, 3)),
+            (slice(0, 9, 2), 1),
+            (slice(1, 9, 3), slice(None)),
+            (slice(None), slice(6, 0, -4)),
+            (slice(0, -3), slice(None, 1, -1)),
+            (slice(-8, -3, 2), slice(None, 6, 2)),
+            (slice(-5, 6, 2), slice(7, -3, -1)),
+        ]
+        for n, idx in enumerate(indices):
+            f = Function(name=f'f{n}', grid=grid)
+            expected = np.zeros(grid.shape, dtype=f.dtype)
+            val = np.arange(expected[idx].size,
+                            dtype=f.dtype).reshape(expected[idx].shape) + 1
+            expected[idx] = val
+            try:
+                f.data[idx] = val
+                failed = False
+            except ValueError:
+                failed = True
+            # Agree on the outcome so a failure on one rank can't hang the others
+            assert not grid.distributor.comm.allreduce(failed), idx
+            gathered = f.data_gather(rank=0)
+            if grid.distributor.myrank == 0:
+                assert np.array_equal(gathered, expected), idx
+
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_setitem_subdomain(self, mode):
+        """
+        Assigning a replicated array to a Function defined on a SubDomain that
+        doesn't start at 0, through full, strided and negative-step slices.
+        """
+        class Middle(SubDomain):
+            name = 'middle'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: ('middle', 3, 1), y: ('middle', 2, 2)}
+
+        grid = Grid(shape=(12, 11))
+        f = Function(name='f', grid=Middle(grid=grid))
+        assert f.shape_global == (8, 7)
+
+        f.data[:] = np.ones((8, 7), dtype=f.dtype)
+        gathered = f.data_gather(rank=0)
+        if grid.distributor.myrank == 0:
+            assert np.all(gathered == 1)
+
+        indices = [
+            (slice(1, None, 3), slice(None, None, -2)),
+            (slice(None, None, -1), slice(5, 0, -2)),
+            (slice(-2, -9, -3), 2),
+            (slice(-20, 20, 2), slice(1, 6)),
+        ]
+        for idx in indices:
+            expected = np.zeros((8, 7), dtype=f.dtype)
+            val = np.arange(expected[idx].size,
+                            dtype=f.dtype).reshape(expected[idx].shape) + 1
+            expected[idx] = val
+            f.data[:] = 0
+            f.data[idx] = val
+            gathered = f.data_gather(rank=0)
+            if grid.distributor.myrank == 0:
+                assert np.array_equal(gathered, expected), idx
 
     @pytest.mark.parallel(mode=4)
     def test_getitem(self, mode):
