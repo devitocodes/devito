@@ -99,8 +99,8 @@ RUN arch="$(uname -m)" && \
         aarch64|arm64) linux=Linux_aarch64 ;; \
         *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
     esac && \
-    export NVARCH=$(ls -1 /opt/nvidia/hpc_sdk/${linux}/ | grep '\.' | head -n 1) && \
-    export CUDA_V=$(ls /opt/nvidia/hpc_sdk/${linux}/${NVARCH}/cuda/ | grep '\.') && \
+    NVARCH="$(find /opt/nvidia/hpc_sdk/${linux}/ -mindepth 1 -maxdepth 1 -name '*.*' -printf '%f\n' | sort | head -n 1)" && \
+    CUDA_V="$(find /opt/nvidia/hpc_sdk/${linux}/${NVARCH}/cuda/ -mindepth 1 -maxdepth 1 -name '*.*' -printf '%f\n' | sort)" && \
     ln -sf /opt/nvidia/hpc_sdk/${linux}/${NVARCH} /opt/nvhpc && \
     ln -sf /opt/nvidia/hpc_sdk/${linux}/${NVARCH}/cuda/${CUDA_V}/extras/CUPTI /opt/CUPTI && \
     ln -sf /opt/nvidia/hpc_sdk/${linux}/comm_libs/${CUDA_V}/nvshmem /opt/nvhpc/comm_libs/nvshmem && \
@@ -108,7 +108,7 @@ RUN arch="$(uname -m)" && \
     ln -sf /opt/nvidia/hpc_sdk/${linux}/${NVARCH}/cuda/${CUDA_V}/compute-sanitizer/compute-sanitizer /opt/nvhpc/compilers/bin/compute-sanitizer
 
 # Starting nvhpc 23.5 and cuda 12.1, hpcx and openmpi are inside the cuda version folder, only the bin is in the comm_libs path
-RUN export CUDA_V=$(/opt/nvhpc/cuda/bin/nvcc --version | sed -n 's/^.*release \([0-9]\+\.[0-9]\+\).*$/\1/p') && \
+RUN CUDA_V="$(/opt/nvhpc/cuda/bin/nvcc --version | sed -n 's/^.*release \([0-9]\+\.[0-9]\+\).*$/\1/p')" && \
     ls /opt/nvhpc/comm_libs/${CUDA_V}/hpcx/ &&\
     if [ -d /opt/nvhpc/comm_libs/${CUDA_V}/hpcx ]; then \
         rm -rf /opt/nvhpc/comm_libs/hpcx && rm -rf /opt/nvhpc/comm_libs/openmpi4 && \
