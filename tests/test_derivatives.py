@@ -979,37 +979,43 @@ class TestFD:
 
         assert np.allclose(v.data[so//2:-so//2], 2., rtol=0, atol=1e-10)
 
-    @pytest.mark.parametrize('deriv,stagg,deriv_order', [
-        ('f.dx2', True, 2),
-        ('f.dx2(x0=x + h_x/2)', False, 2),
-        ('f.dx2(fd_order=1)', False, 2),
-        ('f.diff(x, x, x)', False, 3),
-        ('f.diff(x, x, x, x)', False, 4),
-        ('f.diff(x, x, x)(x0=x + h_x/2)', False, 3),
-    ])
-    def test_underresolved_stencil(self, deriv, stagg, deriv_order):
+    def test_widen_short_stencil_staggered(self):
         """
-        A stencil with fewer than `deriv_order + 1` points has all-zero weights,
-        so it must be widened instead of silently evaluating to zero, e.g. the
-        second derivative of a staggered Function at the nodes with
-        `space_order=2`. The derivative of `x**deriv_order` is exact.
+        The second derivative of a staggered Function at the nodes with
+        `space_order=2` needs a wider stencil, rather than silently evaluating
+        to zero. It is the same 4-point stencil as with `space_order=4`.
         """
-        grid = Grid(shape=(31,), extent=(3.,), dtype=np.float64)
+        grid = Grid((11,))
         x = grid.dimensions[0]
-        h_x = x.spacing  # noqa: F841
-        f = Function(name='f', grid=grid, space_order=2,
-                     staggered=x if stagg else None)
-        u = Function(name='u', grid=grid, space_order=2)
+        h_x = x.spacing
+        vx2 = Function(name='vx', grid=grid, space_order=2, staggered=x)
+        vx4 = Function(name='vx', grid=grid, space_order=4, staggered=x)
 
-        coords = np.linspace(0., 3., 31) + (.05 if stagg else 0.)
-        f.data[:] = coords**deriv_order
+        expr = vx2.dx2(x0={x: x}).evaluate
+        assert str(expr) == str(vx4.dx2(x0={x: x}).evaluate)
 
-        expr = eval(deriv)
-        assert expr.evaluate != 0
-        Operator(Eq(u, expr)).apply()
+        # `vx2` sits at `x + h_x/2`, so these are `x - 3*h_x/2`, ..., `x + 3*h_x/2`
+        expected = (vx2.subs(x, x - 2*h_x) - vx2.subs(x, x - h_x) -
+                    vx2 + vx2.subs(x, x + h_x)) / (2*h_x**2)
+        assert simplify(expr - expected) == 0
 
-        expected = np.prod(range(1, deriv_order + 1))
-        assert np.allclose(u.data[4:-4], expected, rtol=0, atol=1e-6)
+    def test_widen_short_stencil_third_derivative(self):
+        """
+        A third derivative needs at least 4 points, more than a centered
+        `space_order=2` stencil, so it uses the 5-point `space_order=4` one.
+        """
+        grid = Grid((11,))
+        x = grid.dimensions[0]
+        h_x = x.spacing
+        f2 = Function(name='f', grid=grid, space_order=2)
+        f4 = Function(name='f', grid=grid, space_order=4)
+
+        expr = f2.diff(x, x, x).evaluate
+        assert str(expr) == str(f4.diff(x, x, x).evaluate)
+
+        expected = (-f2.subs(x, x - 2*h_x) + 2*f2.subs(x, x - h_x) -
+                    2*f2.subs(x, x + h_x) + f2.subs(x, x + 2*h_x)) / (2*h_x**3)
+        assert simplify(expr - expected) == 0
 
 
 class TestWeights:

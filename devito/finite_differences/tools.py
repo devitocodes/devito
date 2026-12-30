@@ -293,8 +293,8 @@ def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights
     nweights : int, optional
         Number of user-provided weights, if any.
     deriv_order : int, optional
-        Order of the derivative. A stencil needs at least `deriv_order + 1`
-        points to approximate it, so the stencil is widened, if necessary.
+        Order of the derivative. The stencil is widened, if necessary, to the
+        `deriv_order + 1` points needed to approximate it.
 
     Returns
     -------
@@ -316,9 +316,6 @@ def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights
 
     # If provided a pure number, assume it's a valid index
     if x0.is_Number:
-        if not nweights:
-            # At least `deriv_order + 1` points are needed
-            order = max(order, deriv_order + deriv_order % 2)
         d = make_stencil_dimension(expr, -order//2, order//2)
         iexpr = x0 + d * dim.spacing
         return IndexSet(dim, expr=iexpr), x0
@@ -343,16 +340,10 @@ def generate_indices(expr, dim, order, side=None, matvec=None, x0=None, nweights
         else:
             o_min -= 1
 
-    # A stencil with fewer than `deriv_order + 1` points cannot approximate a
-    # `deriv_order` derivative, and its weights would all be zero, e.g. a
-    # second derivative evaluated half-way between two grid points with
-    # `fd_order=2`. In that case, widen the stencil symmetrically about the
-    # evaluation point until it is large enough. User-provided weights are
-    # left untouched
+    # Widen symmetrically if too short for `deriv_order`, e.g. off-grid `dx2`.
+    # User-provided weights fix the stencil size, so they are left as is
     while not nweights and o_max - o_min < deriv_order:
-        r += S.Half
-        o_min = min(o_min, int(np.ceil(mid - r)) + side.val)
-        o_max = max(o_max, int(np.floor(mid + r)) + side.val)
+        o_min, o_max = o_min - 1, o_max + 1
 
     # StencilDimension and expression
     d = make_stencil_dimension(expr, o_min, o_max)
