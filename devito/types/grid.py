@@ -423,7 +423,8 @@ class Grid(CartesianDiscretization, ArgProvider):
         if self.distributor.comm:
             distributor = self.distributor
             args[distributor._obj_comm.name] = distributor._obj_comm.value
-            args.update(distributor._obj_neighborhood._arg_defaults())
+            nb = distributor._obj_neighborhood
+            args.update(nb._arg_defaults(distributor.narrowest))
 
         return args
 
@@ -752,7 +753,9 @@ class AbstractSubDomain(CartesianDiscretization):
 
         # The SubDomain neighborhood, used by the Functions defined on it
         if self.distributor.comm:
-            values.update(self.distributor._obj_neighborhood._arg_values(**kwargs))
+            nb = self.distributor._obj_neighborhood
+            values.update(nb._arg_values(narrowest=self.distributor.narrowest,
+                                         **kwargs))
 
         return values
 
@@ -866,7 +869,12 @@ class SubDomain(AbstractSubDomain):
                             f"Maximum thickness of dimension {k.name} "
                             f"is {s}, not {thickness}"
                         ) from None
+                    # Local, so free of halo exchanges, unless distributed: it
+                    # may then span ranks, and its stencils read across them,
+                    # whatever the decomposition the Operator runs with
+                    local = not grid.distributor.is_parallel
                     sub_dimensions.append(constructor(f'i{k.name}', k, thickness,
+                                                      local=local,
                                                       separated=self.separated))
                     sdshape.append(thickness)
                 else:
