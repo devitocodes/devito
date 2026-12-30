@@ -105,9 +105,12 @@ class Boundary:
         """
         if not self.subs:
             return eq
+        # Into the derivatives too, which `xreplace` would only postpone to
+        # their evaluation
         rhs = uxreplace(eq.rhs, self.subs)
         # Evaluated where the values make it numeric, so that, e.g., the terms
-        # in `sin(theta)` vanish with `theta`
+        # in `sin(theta)` vanish with `theta`; from the inside out, as each
+        # value may make the function around it numeric, e.g. `cos(sin(0))`
         while True:
             numeric = {f: f.func(*f.args) for f in rhs.atoms(sympy.Function)
                        if f.args and all(i.is_Number for i in f.args)}

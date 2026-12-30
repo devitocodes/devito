@@ -255,6 +255,12 @@ class TestLowering:
         out = lower_boundary([tilted, Identity(u, subs={eps: 0})])
         assert all(e.rhs == u.dx2 for e in out[1:])
 
+        # Nested values too, once the inner ones are numbers
+        nested = Eq(u.forward, cos(sin(eps)) * u.dx2 + sin(2*eps) * u.dxdy
+                    + (cos(eps)**2 * u).dy2, subdomain=grid.physical)
+        out = lower_boundary([nested, Identity(u, subs={eps: 0})])
+        assert all(e.rhs == u.dx2 + u.dy2 for e in out[1:])
+
         # Composed, each Boundary applies its own substitutions
         out = lower_boundary([eq, Identity(u, subs={eps: 0}),
                               Identity(u, subs={delta: 0})])
