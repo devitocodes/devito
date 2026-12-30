@@ -211,20 +211,28 @@ def _make_dimension_map(expr):
 
 def _make_global_index_map(expr, dimension_map):
     """
-    Map the Dimensions of a Grid to the global indices they stand for when used
-    as an expression in the lowered `expr`, i.e. Eq(u[x, y], x + y) maps `x` to
-    `x + io_x` and `y` to `y + io_y`. As Indexeds are leaves, their indices are
-    not expressions, and neither is the metadata, e.g. the axes of a transform.
+    Map the Dimensions of a Grid, and the SubDimensions of the SubDomain of `expr`,
+    to the global indices they stand for when used as an expression in the lowered
+    `expr`, i.e. Eq(u[x, y], x + y) maps `x` to `x + io_x` and `y` to `y + io_y`.
+    So does the `ix` of a Function on a SubDomain, e.g. in the indicator of a
+    `halo=0` Derivative. As Indexeds are leaves, their indices are not
+    expressions, and neither is the metadata, e.g. the axes of a transform.
     """
     if not isinstance(expr, Eq):
         return {}
 
     values = retrieve_dimensions(expr, mode='unique')
     grids = {f.grid.root for f in retrieve_functions(expr) if f.grid is not None}
-    return {d: dimension_map.get(d, d) + o
-            for grid in grids
-            for d, o in zip(grid.dimensions, grid.origin_isymbols, strict=True)
-            if dimension_map.get(d, d) in values}
+    offsets = {d: o for grid in grids
+               for d, o in zip(grid.dimensions, grid.origin_isymbols, strict=True)}
+
+    # Other SubDimensions, e.g. `SubDimension.left(...)`, stay local indices, as
+    # they may be used relative to local bounds such as `x_m`
+    candidates = {*offsets, *dimension_map, *dimension_map.values()}
+    return {d: dimension_map.get(d, d) + offsets[d.root]
+            for d in candidates
+            if (d in offsets or (d.is_AbstractSub and d.root in offsets))
+            and dimension_map.get(d, d) in values}
 
 
 def concretize_subdims(exprs, **kwargs):

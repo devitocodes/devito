@@ -894,6 +894,20 @@ class SubDimension(AbstractSubDimension):
         comm = args.comm if args.options['mpi'] else None
         mpi_raise(error, InvalidArgument, comm=comm)
 
+    def _arg_extent(self, args):
+        """
+        The runtime number of points of `self` on this rank, given `args`.
+        """
+        from devito.symbolics import normalize_args
+
+        # Localized as for the concrete SubDimensions, whose thickness symbols are
+        # the ones in `args`
+        values = dict(args)
+        for t in self.thickness:
+            values.update(t._arg_values(grid=args.grid))
+
+        return self.symbolic_size.subs(normalize_args(values))
+
     @classmethod
     def _arg_check_thickness(cls, dimensions, args):
         """

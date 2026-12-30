@@ -580,11 +580,19 @@ class PragmaDeviceAwareTransformer(DeviceAwareMixin, PragmaShmTransformer):
             return super()._make_guard(parregion, *args)
 
         cond = []
-        # There must be at least one iteration or potential crash
+        tree = retrieve_iteration_tree(parregion.root)[0][:parregion.ncollapsed]
         if not parregion.is_Affine:
-            trees = retrieve_iteration_tree(parregion.root)
-            tree = trees[0][:parregion.ncollapsed]
+            # There must be at least one iteration or potential crash
             cond.extend([i.symbolic_size > 0 for i in tree])
+        elif parregion.ncollapsed > 1:
+            # Bounds offset by runtime symbols, such as SubDomain thicknesses, may
+            # give a negative trip count, e.g. in an empty MPI overlap region. NVHPC
+            # (25.7) runs such a tiled nest as a slow no-op, and a collapsed one
+            # incorrectly, so skip it
+            for i in tree:
+                root = i.dim.root
+                if i.symbolic_size.free_symbols - {root.symbolic_min, root.symbolic_max}:
+                    cond.append(i.symbolic_size > 0)
 
         # SparseFunctions and Functions on SubDomains may have empty storage.
         # A zero-size copy-in gives no device pointer for a `present` clause

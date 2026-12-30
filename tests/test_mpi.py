@@ -31,7 +31,7 @@ from devito.mpi.routines import (
     MPIRegion
 )
 from devito.operator.operator import ArgumentsMap
-from devito.passes.iet.mpi import _sink_halospots
+from devito.passes.iet.mpi import _semantical_eq_loc_indices, _sink_halospots
 from devito.tools import Bunch
 from devito.types import Bundle
 from devito.types.dimension import ModuloDimension, RankOffset
@@ -1238,6 +1238,27 @@ class TestGlobalIndex:
         check[[0, -1], :] = check[:, [0, -1]] = 0
         assert np.all(f.data[:] == check[f.local_indices])
 
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_subdimension_as_expression(self, mode):
+        """Same as above, but with the SubDimensions of a Function on the SubDomain."""
+        class Inner(SubDomain):
+            name = 'inner'
+
+            def define(self, dimensions):
+                return {d: ('middle', 1, 1) for d in dimensions}
+
+        grid = Grid(shape=(8, 8))
+        inner = Inner(grid=grid)
+        f = Function(name='f', grid=grid)
+        g = Function(name='g', grid=inner)
+        ix, iy = g.dimensions
+
+        Operator(Eq(f, 10*ix + iy + g, subdomain=inner))()
+
+        check = 10*np.arange(8)[:, None] + np.arange(8)
+        check[[0, -1], :] = check[:, [0, -1]] = 0
+        assert np.all(f.data[:] == check[f.local_indices])
+
     @pytest.mark.parallel(mode=[2])
     def test_dimension_indexing_unaffected(self, mode):
         """Dimensions indexing a Function remain rank-local."""
@@ -1965,6 +1986,21 @@ class TestCodeGeneration:
         for i, v in enumerate([v2, v1]):
             assert calls[i].arguments[0] is v
 
+    def test_merge_locindices_unordered(self):
+        """
+        Test that the time indices of HaloSchemes are compared whatever their
+        order, which may differ between MPI ranks.
+        """
+        t0, t1 = Bunch(modulo=3), Bunch(modulo=3)
+        t2, t3 = Bunch(modulo=1), Bunch(modulo=1)
+
+        def hsf(*loc_values):
+            return Bunch(loc_indices={'time'}, loc_values=loc_values)
+
+        assert not _semantical_eq_loc_indices(hsf(t1, t0), hsf(t1))
+        assert not _semantical_eq_loc_indices(hsf(t0, t1), hsf(t1))
+        assert _semantical_eq_loc_indices(hsf(t0, t2), hsf(t3, t0))
+
     @pytest.mark.parallel(mode=1)
     @switchconfig(autopadding=True)
     def test_process_but_avoid_haloupdate_along_replicated(self, mode):
@@ -2326,6 +2362,29 @@ class TestCodeGeneration:
         # More specifically, we ensure HaloSpot(v2) is on the last loop nest
         assert calls[0].arguments[0] is v1
         assert calls[1].arguments[0] is v2
+
+    @pytest.mark.parallel(mode=2)
+    def test_haloupdate_if_increment_reads_elsewhere(self, mode):
+        """
+        An increment that reads the incremented Function at other points than
+        those it updates needs the halo of the Function.
+        """
+        grid = Grid(shape=(11, 11))
+        x, y = grid.dimensions
+
+        g = Function(name='g', grid=grid, space_order=2)
+
+        op = Operator([Eq(g, 1),
+                       Inc(g.subs(y, 0), g.subs({x: x + x.spacing, y: 1}))])
+        op.apply()
+
+        assert len(FindNodes(HaloUpdateCall).visit(op)) == 1
+        # The last node reads past the domain, in the zero halo
+        expected = np.full(11, 2.)
+        expected[-1] = 1
+        data = g.data_gather(rank=0)
+        if grid.distributor.myrank == 0:
+            assert np.all(data[:, 0] == expected)
 
     @pytest.mark.parallel(mode=1)
     def test_hoist_haloupdate_if_in_the_middle(self, mode):
@@ -3783,6 +3842,34 @@ class TestOperatorAdvanced:
                  opt=('advanced', {'expand': expand})).apply()
 
         assert np.allclose(out.data, ref.data)
+
+    @pytest.mark.parametrize('mode', [
+        pytest.param(None, id='serial'),
+        pytest.param(4, marks=pytest.mark.parallel, id='basic')
+    ])
+    def test_inc_subdomain_halo(self, mode):
+        """
+        An `Inc` on a SubDomain reading its target Function with a stencil, at the
+        previous time step, exchanges the halo of that Function.
+        """
+        class Core(SubDomain):
+            name = 'core'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: ('middle', 6, 0), y: y}
+
+        grid = Grid(shape=(64, 8), dtype=np.float64)
+        core = Core(grid=grid)
+        u, ref = (TimeFunction(name=n, grid=grid, space_order=4) for n in ('u', 'ref'))
+
+        u.data[:] = ref.data[:] = np.random.default_rng(0).normal(size=u.shape_global)
+
+        Operator([Eq(u.forward, u), Inc(u.forward, 0.1*u.dx, subdomain=core),
+                  Eq(ref.forward, ref),
+                  Eq(ref.forward, ref + 0.1*ref.dx, subdomain=core)]).apply(time_M=1)
+
+        assert np.allclose(u.data, ref.data)
 
     @pytest.mark.parallel(mode=4)
     def test_rank_offset_empty(self, mode):
