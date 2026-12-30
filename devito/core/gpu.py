@@ -10,7 +10,7 @@ from devito.passes.clusters import (
     Lift, apply_par_tiles, blocking, buffering, cire, cse, factorize, fission, fuse,
     memcpy_prefetch, optimize_pows, tasking
 )
-from devito.passes.equations import collect_derivatives
+from devito.passes.equations import cancel_reciprocals, collect_derivatives
 from devito.passes.iet import (
     DeviceAccTarget, DeviceCXXOmpTarget, DeviceOmpTarget, check_stability, hoist_prodders,
     linearize, mpiize, pthreadify, relax_incr_dimensions
@@ -207,6 +207,7 @@ class DeviceAdvOperator(DeviceOperatorMixin, CoreOperator):
     @classmethod
     @timed_pass(name='specializing.DSL')
     def _specialize_dsl(cls, expressions, **kwargs):
+        expressions = cancel_reciprocals(expressions, **kwargs)
         expressions = collect_derivatives(expressions, **kwargs)
 
         return expressions
