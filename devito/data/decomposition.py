@@ -154,8 +154,10 @@ class Decomposition(tuple):
               input doesn't intersect with the local subdomain, then ``min'``
               and ``max'`` are two unspecified ints such that ``max'=min'-n``,
               with ``n > 1``.
-            * slice(a, b). Like above, with ``min=a`` and ``max=b-1``.
-              Return ``slice(min', max'+1)``.
+            * slice. The entries it selects are resolved as in NumPy (so
+              negative steps and out-of-range bounds are allowed); return a
+              local slice selecting, in the same order, those owned by the
+              local subdomain.
         rel : bool, optional
             If False, convert into an absolute, instead of a relative, local index.
 
@@ -243,111 +245,46 @@ class Decomposition(tuple):
                 else:
                     # This should raise an exception when used to access a numpy.array
                     return glb_idx
-            else:
-                # index_glb_to_loc((min, max))
+            elif isinstance(glb_idx, slice):
                 # index_glb_to_loc(slice(...))
-                if isinstance(glb_idx, tuple):
-                    if len(glb_idx) != 2:
-                        raise TypeError(f"Cannot convert index from `{type(glb_idx)}`")
-                    if self.loc_empty:
-                        return (-1, -3)
-                    glb_idx_min, glb_idx_max = glb_idx
-                    retfunc = lambda a, b: (a, b)
-                elif isinstance(glb_idx, slice):
-                    if self.loc_empty:
-                        return slice(-1, -3)
-                    if glb_idx.step >= 0 and glb_idx.stop == glb_min:
-                        glb_idx_min = glb_min if glb_idx.start is None \
-                            else glb_idx.start
-                        glb_idx_max = glb_min
-                        retfunc = lambda a, b: slice(a, b, glb_idx.step)
-                    elif glb_idx.step >= 0:
-                        glb_idx_min = glb_min if glb_idx.start is None \
-                            else glb_idx.start
-                        glb_idx_max = glb_max \
-                            if glb_idx.stop is None \
-                            else glb_idx.stop-1
-                        retfunc = lambda a, b: slice(a, b + 1, glb_idx.step)
-                    else:
-                        glb_idx_min = glb_min if glb_idx.stop is None \
-                            else glb_idx.stop+1
-                        glb_idx_max = glb_max if glb_idx.start is None \
-                            else glb_idx.start
-                        retfunc = lambda a, b: slice(b, a - 1, glb_idx.step)
-                else:
+                if self.loc_empty:
+                    return slice(-1, -3)
+                # The owned entries among those selected by `glb_idx`, which
+                # NumPy semantics resolve against the global size
+                owned = range(self.size)[glb_idx][self.owned_positions(glb_idx)]
+                if not owned:
+                    return slice(-1, -3)
+                start = owned[0] - base
+                stop = owned[-1] - base + (1 if owned.step > 0 else -1)
+                return slice(start, None if stop < 0 else stop, owned.step)
+            elif isinstance(glb_idx, tuple):
+                # index_glb_to_loc((min, max))
+                if len(glb_idx) != 2:
                     raise TypeError(f"Cannot convert index from `{type(glb_idx)}`")
+                if self.loc_empty:
+                    return (-1, -3)
+                glb_idx_min, glb_idx_max = glb_idx
                 # -> Handle negative min/max
                 if glb_idx_min is not None and glb_idx_min < 0:
                     glb_idx_min = glb_max + glb_idx_min + 1
                 if glb_idx_max is not None and glb_idx_max < 0:
                     glb_idx_max = glb_max + glb_idx_max + 1
-
                 # -> Do the actual conversion
-                # Compute loc_min. For a slice with step > 0 this will be
-                # used to produce slice.start and for a slice with step < 0 slice.stop.
-                # If glb_idx is a slice with step > 1 then for any given decomposition
-                # this case must be treated separately since the slice start may not
-                # coincide with loc_abs_min.
-                if isinstance(glb_idx, slice) and glb_idx.step is not None \
-                        and glb_idx.step > 1:
-                    if glb_idx_min > loc_abs_max:
-                        return retfunc(-1, -3)
-                    elif glb_idx.start is None:  # glb start is zero.
-                        loc_min = loc_abs_min - base \
-                            + np.mod(glb_idx.step - np.mod(base, glb_idx.step),
-                                     glb_idx.step)
-                    elif glb_idx_min >= loc_abs_min:
-                        # The slice starts within this subdomain, so its first
-                        # selected index is the start itself (the stride phase
-                        # begins here, not at loc_abs_min).
-                        loc_min = glb_idx_min - base
-                    else:  # the slice started in an earlier subdomain
-                        # Advance to the first in-stride index at or after this
-                        # subdomain's start.
-                        loc_min = loc_abs_min - base \
-                            + np.mod(glb_idx.step - np.mod(base - glb_idx.start,
-                                                           glb_idx.step), glb_idx.step)
-                elif glb_idx_min is None or glb_idx_min < loc_abs_min:
+                if glb_idx_min is None or glb_idx_min < loc_abs_min:
                     loc_min = loc_abs_min - base
                 elif glb_idx_min > loc_abs_max:
-                    return retfunc(-1, -3)
+                    return (-1, -3)
                 else:
                     loc_min = glb_idx_min - base
-                # Compute loc_max. For a slice with step > 0 this will be
-                # used to produce slice.stop and for a slice with step < 0 slice.start.
-                # If glb_idx is a slice with step < -1 then for any given decomposition
-                # this case must be treated separately since the slice start may not
-                # coincide with loc_abs_max.
-                if isinstance(glb_idx, slice) and glb_idx.step is not None \
-                        and glb_idx.step < -1:
-                    if glb_idx_max < loc_abs_min:
-                        return retfunc(-1, -3)
-                    elif glb_idx.start is None:
-                        loc_max = top - base \
-                            + np.mod(glb_idx.step - np.mod(top - glb_max,
-                                                           glb_idx.step), glb_idx.step)
-                    elif glb_idx_max <= loc_abs_max:
-                        # The slice's high end (its start) is within this
-                        # subdomain, so the first selected index is the start
-                        # itself (the stride phase begins here, not at loc_abs_max).
-                        loc_max = glb_idx_max - base
-                    else:  # the slice's high end is in a later subdomain
-                        # Step back to the first in-stride index at or below this
-                        # subdomain's end.
-                        loc_max = top - base \
-                            + np.mod(glb_idx.step - np.mod(top - glb_idx.start,
-                                                           glb_idx.step), glb_idx.step)
-                elif glb_idx_max is None or glb_idx_max > loc_abs_max:
+                if glb_idx_max is None or glb_idx_max > loc_abs_max:
                     loc_max = loc_abs_max - base
                 elif glb_idx_max < loc_abs_min:
-                    return retfunc(-1, -3)
+                    return (-1, -3)
                 else:
                     loc_max = glb_idx_max - base
-                # Check for the special case of a slice with negative step
-                if isinstance(glb_idx, slice) and glb_idx.step < 0 and loc_min <= 0:
-                    return slice(loc_max, None, glb_idx.step)
-                else:
-                    return retfunc(loc_min, loc_max)
+                return (loc_min, loc_max)
+            else:
+                raise TypeError(f"Cannot convert index from `{type(glb_idx)}`")
         elif len(args) == 2:
             # index_glb_to_loc(offset, side)
             if self.loc_empty:
@@ -371,6 +308,41 @@ class Decomposition(tuple):
                     return None
         else:
             raise TypeError(f'Expected 1 or 2 arguments, found {len(args)}')
+
+    def owned_positions(self, glb_idx):
+        """
+        The positions, among the entries selected by the global slice
+        ``glb_idx``, of those owned by the local subdomain. The selection is
+        resolved as in NumPy, so negative steps and out-of-range bounds are
+        allowed. As the subdomains are contiguous, the result is a slice.
+
+        Examples
+        --------
+        The entries 1, 4, 7 and 10 are selected; the local subdomain [5, 7]
+        owns the third of them.
+
+        >>> d = Decomposition([[0, 1, 2], [3, 4], [5, 6, 7], [8, 9, 10, 11]], 2)
+        >>> d.owned_positions(slice(1, None, 3))
+        slice(2, 3, None)
+
+        The entries 11, 9, 7, 5, 3 and 1 are selected; the local subdomain
+        owns the third and the fourth of them.
+
+        >>> d.owned_positions(slice(None, None, -2))
+        slice(2, 4, None)
+        """
+        selected = range(self.size)[glb_idx]
+        if self.loc_empty or not selected:
+            return slice(0, 0)
+        # Same shift as in `index_glb_to_loc`, for Functions on a SubDomain
+        lo = self.loc_abs_min - self.glb_min
+        hi = self.loc_abs_max - self.glb_min
+        if selected.step < 0:
+            lo, hi = hi, lo
+        # Positions `k` such that `selected[k]` lies in the local subdomain
+        first = max(0, -((selected.start - lo) // selected.step))
+        last = min(len(selected), (hi - selected.start) // selected.step + 1)
+        return slice(first, max(first, last))
 
     def index_loc_to_glb(self, *args):
         """

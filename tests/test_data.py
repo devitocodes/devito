@@ -6,7 +6,7 @@ import pytest
 from devito import (  # noqa
     ALLOC_ALIGNED, ALLOC_GUARD, Dimension, Eq, Function, Grid, Operator,
     PrecomputedSparseFunction, PrecomputedSparseTimeFunction, SparseFunction,
-    SparseTimeFunction, TimeFunction, clear_cache, configuration, switchconfig
+    SparseTimeFunction, SubDomain, TimeFunction, clear_cache, configuration, switchconfig
 )
 from devito.data import LEFT, RIGHT, Decomposition, convert_index, loc_data_idx
 from devito.data.allocators import DataReference, PosixAllocator
@@ -532,7 +532,7 @@ class TestDecomposition:
 
         # Positive step, start strictly inside the owning subdomain
         assert d0.index_glb_to_loc(slice(2, 12, 2)) == slice(2, 3, 2)   # -> [2]
-        assert d2.index_glb_to_loc(slice(6, 12, 2)) == slice(1, 3, 2)   # -> [6]
+        assert d2.index_glb_to_loc(slice(6, 12, 2)) == slice(1, 2, 2)   # -> [6]
 
         # Negative step, high end (the start) strictly inside the subdomain
         assert d2.index_glb_to_loc(slice(5, 0, -2)) == slice(0, None, -2)   # -> [5]
@@ -1272,6 +1272,45 @@ class TestDataDistributed:
                 failed = True
             # Agree on the outcome so a failure on one rank can't hang the others
             assert not grid.distributor.comm.allreduce(failed), idx
+            gathered = f.data_gather(rank=0)
+            if grid.distributor.myrank == 0:
+                assert np.array_equal(gathered, expected), idx
+
+    @pytest.mark.parallel(mode=[2, 4])
+    def test_setitem_subdomain(self, mode):
+        """
+        Assigning a replicated array to a Function defined on a SubDomain that
+        doesn't start at 0, through full, strided and negative-step slices.
+        """
+        class Middle(SubDomain):
+            name = 'middle'
+
+            def define(self, dimensions):
+                x, y = dimensions
+                return {x: ('middle', 3, 1), y: ('middle', 2, 2)}
+
+        grid = Grid(shape=(12, 11))
+        f = Function(name='f', grid=Middle(grid=grid))
+        assert f.shape_global == (8, 7)
+
+        f.data[:] = np.ones((8, 7), dtype=f.dtype)
+        gathered = f.data_gather(rank=0)
+        if grid.distributor.myrank == 0:
+            assert np.all(gathered == 1)
+
+        indices = [
+            (slice(1, None, 3), slice(None, None, -2)),
+            (slice(None, None, -1), slice(5, 0, -2)),
+            (slice(-2, -9, -3), 2),
+            (slice(-20, 20, 2), slice(1, 6)),
+        ]
+        for idx in indices:
+            expected = np.zeros((8, 7), dtype=f.dtype)
+            val = np.arange(expected[idx].size,
+                            dtype=f.dtype).reshape(expected[idx].shape) + 1
+            expected[idx] = val
+            f.data[:] = 0
+            f.data[idx] = val
             gathered = f.data_gather(rank=0)
             if grid.distributor.myrank == 0:
                 assert np.array_equal(gathered, expected), idx

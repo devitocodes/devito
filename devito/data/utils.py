@@ -14,7 +14,6 @@ __all__ = [
     'index_is_basic',
     'is_windowed',
     'loc_data_idx',
-    'owned_positions',
 ]
 
 
@@ -76,11 +75,12 @@ def index_dist_to_repl(idx, decomposition):
     if decomposition is None:
         return PROJECTED if is_integer(idx) else slice(None)
 
-    # Derive shift value
     if isinstance(idx, slice):
-        value = idx.start if idx.step is None or idx.step >= 0 else idx.stop
-    else:
-        value = idx
+        # The part of the replicated array that lands on the local subdomain
+        return decomposition.owned_positions(idx)
+
+    # Derive shift value
+    value = idx
     if value is None:
         value = 0
     elif not is_integer(value):
@@ -100,38 +100,8 @@ def index_dist_to_repl(idx, decomposition):
         return [i - value for i in idx]
     elif isinstance(idx, np.ndarray):
         return idx - value
-    elif isinstance(idx, slice):
-        if idx.step is not None and idx.step < 0 and idx.stop is None:
-            return slice(idx.start - value, None, idx.step)
-        return slice(idx.start - value, idx.stop - value, idx.step)
     else:
         raise ValueError(f"Cannot apply shift to type `{type(idx)}`")
-
-
-def owned_positions(idx, decomposition):
-    """
-    The positions, within the entries selected by the global slice `idx`, of
-    those owned by the calling rank. This is the part of a replicated value
-    that a rank writes when it is assigned through `idx`.
-
-    Examples
-    --------
-    The entries 1, 4, 7 and 10 are selected; the local subdomain [5, 7] owns
-    the third of them.
-
-    >>> from devito.data import Decomposition
-    >>> d = Decomposition([[0, 1, 2], [3, 4], [5, 6, 7], [8, 9, 10, 11]], 2)
-    >>> owned_positions(slice(1, None, 3), d)
-    slice(2, 3, None)
-    """
-    if decomposition.loc_empty:
-        return slice(0, 0)
-    start, stop, step = idx.indices(decomposition.size)
-    assert step > 0
-    nselected = len(range(start, stop, step))
-    first = max(0, -(-(decomposition.loc_abs_min - start) // step))
-    last = min(nselected - 1, (decomposition.loc_abs_max - start) // step)
-    return slice(first, max(first, last + 1))
 
 
 def convert_index(idx, decomposition, mode='glb_to_loc'):
