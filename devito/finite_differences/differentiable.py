@@ -2,7 +2,6 @@ from collections import ChainMap
 from functools import cached_property, singledispatch
 from itertools import product
 
-import numpy as np
 import sympy
 from sympy.core.add import _addsort
 from sympy.core.decorators import call_highest_priority
@@ -18,14 +17,15 @@ except ImportError:
 from devito.finite_differences.interpolation import (
     interp_at, interp_mapper, post_x0_indices
 )
-from devito.finite_differences.tools import coeff_priority, make_shift_x0
+from devito.finite_differences.tools import make_shift_x0
+from devito.finite_differences.weights import Weights, coeff_priority
 from devito.logger import warning
 from devito.tools import (
     Pickable, Tag, as_tuple, extract_dtype, filter_ordered, flatten, frozendict,
     infer_dtype, infer_dtype_from_args, is_integer, is_number, memoized_func, split
 )
-from devito.types import Array, DimensionTuple, Evaluable, StencilDimension
-from devito.types.basic import AbstractFunction, Indexed
+from devito.types import DimensionTuple, Evaluable
+from devito.types.basic import AbstractFunction
 
 __all__ = [
     'Conj',
@@ -38,7 +38,6 @@ __all__ = [
     'LocalScatter',
     'LocalSum',
     'Real',
-    'Weights',
 ]
 
 
@@ -1162,157 +1161,6 @@ class LocalScatter(sympy.Expr, Evaluable, Pickable):
 
     func = Evaluable._rebuild
     __reduce_ex__ = Pickable.__reduce_ex__
-
-
-class WeightsIndexed(Indexed):
-
-    @property
-    def dimension(self):
-        return self.function.dimension
-
-
-class Weights(Array):
-
-    """
-    The weights (or coefficients) of a finite-difference expansion.
-    """
-
-    # Use IndexedWeights for the underlying Indexed objects because they
-    # are guaranteed to appear at the end on an expression's .args.
-    # This makes it dramatically easier to implement substutions. It also makes
-    # it easier to visually parse IndexDerivatives when looking at them
-    _indexed_cls = WeightsIndexed
-
-    def __init_finalize__(self, *args, **kwargs):
-        dimensions = as_tuple(kwargs.get('dimensions'))
-        weights = kwargs.get('initvalue')
-
-        assert len(dimensions) == 1
-        d = dimensions[0]
-        assert isinstance(d, StencilDimension) and d.symbolic_size == len(weights)
-        assert isinstance(weights, (list, tuple, np.ndarray))
-
-        # Normalize `weights`
-        from devito.symbolics import pow_to_mul
-        weights = tuple(pow_to_mul(sympy.sympify(i)) for i in weights)
-
-        kwargs['scope'] = kwargs.get('scope', 'stack')
-        kwargs['initvalue'] = weights
-
-        super().__init_finalize__(*args, **kwargs)
-
-    @classmethod
-    def class_key(cls):
-        # Ensure Weights appear before any other AbstractFunction
-        p, v, _ = Array.class_key()
-        return p, v - 1, cls.__name__
-
-    def __eq__(self, other):
-        return (isinstance(other, Weights) and
-                self.name == other.name and
-                self.dimension == other.dimension and
-                self.indices == other.indices and
-                self.dtype is other.dtype and
-                self.weights == other.weights)
-
-    __hash__ = sympy.Basic.__hash__
-
-    def _hashable_content(self):
-        return (self.name, self.dimension, str(self.weights), self.scope,
-                np.dtype(self.dtype).name)
-
-    @property
-    def dimension(self):
-        return self.dimensions[0]
-
-    weights = Array.initvalue
-
-    @cached_property
-    def symmetry(self):
-        """
-        The sign relating mirrored coefficients: `1` for symmetric weights,
-        `-1` for antisymmetric weights, or `None` otherwise.
-
-        An odd antisymmetric sequence must have a zero center coefficient.
-        """
-        weights = self.weights
-        if not weights:
-            return None
-
-        middle = len(weights) // 2
-        pairs = tuple(zip(weights[:middle],
-                          reversed(weights[middle + len(weights) % 2:]),
-                          strict=True))
-
-        if all(left.equals(right) is True for left, right in pairs):
-            return sympy.S.One
-        if all(left.equals(-right) is True for left, right in pairs) and \
-           (len(weights) % 2 == 0 or weights[middle].equals(0) is True):
-            return sympy.S.NegativeOne
-
-        return None
-
-    @cached_property
-    def coefficient_span(self):
-        """
-        Paired weights and their offset within the original stencil.
-
-        Symmetric or antisymmetric weights retain their full span, including
-        symmetric zero padding. Otherwise, trim known zeros at both ends and
-        return rebuilt weights together with their starting offset. The
-        resulting weights may still have no symmetry.
-        """
-        if self.symmetry is not None:
-            return self, 0
-
-        weights = self.weights
-        first, last = 0, len(weights)
-        while first < last and weights[first].is_zero is True:
-            first += 1
-        while last > first and weights[last - 1].is_zero is True:
-            last -= 1
-
-        if first == 0 and last == len(weights):
-            return self, 0
-
-        d = self.dimension
-        dimension = d._rebuild(_min=d._min + first, _max=d._min + last - 1)
-        return self._rebuild(dimensions=dimension, initvalue=weights[first:last]), first
-
-    def _xreplace(self, rule):
-        if self in rule:
-            return rule[self], True
-        elif not rule:
-            return self, False
-        else:
-            try:
-                weights, flags = zip(
-                    *[i._xreplace(rule) for i in self.weights], strict=True
-                )
-                if any(flags):
-                    return self.func(initvalue=weights, function=None), True
-            except AttributeError:
-                # `float` weights
-                pass
-            return super()._xreplace(rule)
-
-    @cached_property
-    def _npweights(self):
-        # NOTE: `self.weights` cannot just be an array or SymPy will fail
-        # internally at `__eq__` since numpy arrays requite .all, not ==,
-        # for equality comparison
-        return np.array(self.weights)
-
-    def value(self, idx):
-        try:
-            v = self.weights[idx]
-        except TypeError:
-            # E.g., `idx` is a tuple
-            v = self._npweights[idx]
-        if v.is_Number or v.is_Indexed:
-            return sympy.sympify(v)
-        else:
-            return self[idx]
 
 
 class IndexDerivativeProperty(Tag):

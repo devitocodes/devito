@@ -7,11 +7,12 @@ from sympy import Rational, S, sympify
 from devito.logger import warning
 from devito.tools import extract_dtype, infer_dtype
 
-from .differentiable import DiffDerivative, EvalDerivative, Weights, merge_growth
+from .differentiable import DiffDerivative, EvalDerivative, merge_growth
 from .tools import (
-    TaylorWeights, centered, check_input, direct, fd_weights_registry, generate_indices,
-    left, process_weights, right, transpose
+    centered, check_input, direct, generate_indices, left, process_weights, right,
+    transpose
 )
+from .weights import TaylorWeights, Weights, fd_weights_registry
 
 __all__ = [
     'centered',

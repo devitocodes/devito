@@ -2,8 +2,9 @@ from functools import wraps
 
 from devito.types.dimension import StencilDimension
 
-from .differentiable import DiffDerivative, Weights
-from .tools import fd_weights_registry, generate_indices
+from .differentiable import DiffDerivative
+from .tools import generate_indices
+from .weights import Weights, fd_weights_registry
 
 __all__ = ['d45', 'drot']
 
