@@ -297,7 +297,7 @@ class WeightedInterpolator(GenericInterpolator):
         # If the interpolation operation is limited to a SubDomain,
         # use the SubDimensions of that SubDomain
         if subdomain:
-            gdims = tuple(subdomain.dimension_map[d] for d in self._gdims)
+            gdims = tuple(subdomain.dimension_map[d.root] for d in self._gdims)
         else:
             gdims = self._gdims
 
@@ -305,7 +305,7 @@ class WeightedInterpolator(GenericInterpolator):
         rdims = []
         pos = self.sfunction._position_map(shifts=shifts).values()
 
-        for (d, rd, p) in zip(gdims, self._cdim, pos, strict=True):
+        for (d, gd, rd, p) in zip(gdims, self._gdims, self._cdim, pos, strict=True):
             # Add conditional to avoid OOB
             lb = sympy.And(rd + p >= d.symbolic_min - self.r, evaluate=False)
             ub = sympy.And(rd + p <= d.symbolic_max + self.r, evaluate=False)
@@ -318,7 +318,7 @@ class WeightedInterpolator(GenericInterpolator):
                 rank_populated = subdomain.distributor.rank_populated
                 cond = sympy.And(rank_populated, cond)
 
-            rdims.append(self.sfunction._cond_rdim(d.root, cond))
+            rdims.append(self.sfunction._cond_rdim(gd, cond))
 
         return DimensionTuple(*rdims, getters=gdims)
 
@@ -456,8 +456,8 @@ class WeightedInterpolator(GenericInterpolator):
         # Index substitution to make in variables
         subs = {
             ki: c + p
-            for ((k, c), p) in zip(mapper.items(), pos, strict=True)
-            for ki in {k, k.root}
+            for ((k, c), gd, p) in zip(mapper.items(), self._gdims, pos, strict=True)
+            for ki in {k, gd, k.root}
         }
 
         idx_subs = {v: v.subs(subs) for v in variables}
