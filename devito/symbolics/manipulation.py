@@ -493,7 +493,10 @@ def subs_op_args(expr, args):
     contain string keys, with values that are not themselves expressions
     which will be substituted into.
     """
-    return expr.subs({i.name: args[i.name] for i in expr.free_symbols if i.name in args})
+    mapper = {i.name: args[i.name] for i in expr.free_symbols if i.name in args}
+
+    # Differentiable objects are not evaluated by `subs`
+    return expr.subs(mapper).doit()
 
 
 def normalize_args(args):
