@@ -1011,6 +1011,7 @@ def lower_schedule(schedule, meta, sregistry, opt_ftemps, opt_min_dtype, opt_min
             min_halo = {i.dim: Size(abs(i.lower), abs(i.upper)) for i in writeto}
 
             functions = [] if opt_minmem else retrieve_functions(pivot)
+            functions = [f for f in functions if not f.is_RowWeight]
 
             halo = dict(min_halo)
             for f in functions:
@@ -1376,6 +1377,9 @@ class Group(tuple):
         ret = defaultdict(lambda: (-np.inf, np.inf))
         for i, ofs in zip(c.indexeds, c.offsets, strict=True):
             f = i.function
+            if f.is_RowWeight:
+                # Defined at every row, so never out of bounds
+                continue
 
             for l in ofs.labels:
                 if isinstance(l, StencilDimension):

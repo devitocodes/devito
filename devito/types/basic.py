@@ -319,6 +319,7 @@ class Basic(CodeSymbol):
     is_TimeFunction = False
     is_TempFunction = False
     is_SparseTimeFunction = False
+    is_RowWeight = False
     is_SparseFunction = False
 
     # Time dependence

@@ -16,7 +16,7 @@ from devito.deprecations import deprecations
 from devito.exceptions import InvalidArgument
 from devito.finite_differences import Differentiable, generate_fd_shortcuts
 from devito.finite_differences.interpolation import interp_mapper
-from devito.finite_differences.tools import fd_weights_registry
+from devito.finite_differences.weights import fd_weights_registry
 from devito.logger import debug, warning
 from devito.mpi import MPI
 from devito.parameters import configuration

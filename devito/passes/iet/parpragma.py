@@ -321,9 +321,12 @@ class PragmaShmTransformer(ShmTransformer, PragmaSimdTransformer):
         # Vector-expand all written Arrays within `partree`, since at least
         # one of the parallelized Iterations requires thread-private Arrays
         # E.g. a(x, y) -> b(tid, x, y), where `tid` is the ThreadID Dimension
+        # An Array written in more than one place, e.g. over different ranges of
+        # rows, is expanded once
+        writes = dict.fromkeys(n.write for n in FindNodes(Expression).visit(partree))
+
         vexpandeds = []
-        for n in FindNodes(Expression).visit(partree):
-            i = n.write
+        for i in writes:
             if not (i.is_Array or i.is_TempFunction):
                 continue
             elif partree.dim._defines.intersection(i.dimensions):

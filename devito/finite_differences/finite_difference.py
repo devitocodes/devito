@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import suppress
 
 import numpy as np
@@ -7,11 +7,12 @@ from sympy import Rational, S, sympify
 from devito.logger import warning
 from devito.tools import extract_dtype, infer_dtype
 
-from .differentiable import DiffDerivative, EvalDerivative, Weights, merge_growth
+from .differentiable import DiffDerivative, EvalDerivative, merge_growth
 from .tools import (
-    TaylorWeights, centered, check_input, direct, fd_weights_registry, generate_indices,
-    left, process_weights, right, transpose
+    centered, check_input, direct, generate_indices, left, process_weights, right,
+    transpose
 )
+from .weights import RowWeights, TaylorWeights, Weights, fd_weights_registry
 
 __all__ = [
     'centered',
@@ -30,7 +31,8 @@ _PRECISION = {np.float32: 9, np.float64: 20, np.complex64: 9, np.complex128: 20}
 
 
 @check_input
-def cross_derivative(expr, dims, fd_order, deriv_order, x0=None, side=None, **kwargs):
+def cross_derivative(expr, dims, fd_order, deriv_order, x0=None, side=None,
+                     fd_indices=None, weights=None, **kwargs):
     """
     Arbitrary-order cross derivative of a given expression.
 
@@ -56,6 +58,10 @@ def cross_derivative(expr, dims, fd_order, deriv_order, x0=None, side=None, **kw
     expand : bool, optional, default=True
         If True, the derivative is fully expanded as a sum of products,
         otherwise an IndexSum is returned.
+    fd_indices : dict of {Dimension: tuple of numbers}, optional
+        The stencil points along each Dimension (see `generic_derivative`).
+    weights : tuple of numbers or dict of {Dimension: tuple of numbers}, optional
+        The weights along each Dimension (see `weights_along`).
 
     Returns
     -------
@@ -95,11 +101,25 @@ f(x + 2*h_x, y + h_y)*g(x + 2*h_x, y + h_y)/h_x) + \
 f(x + 2*h_x, y + 2*h_y)*g(x + 2*h_x, y + 2*h_y)/h_x)/h_y
     """
     x0 = x0 or {}
+    fd_indices = fd_indices or {}
     for d, fd, dim in zip(deriv_order, fd_order, dims, strict=True):
         expr = generic_derivative(expr, dim=dim, fd_order=fd, deriv_order=d, x0=x0,
-                                  side=side, **kwargs)
+                                  side=side, fd_indices=fd_indices.get(dim),
+                                  weights=weights_along(weights, dim), **kwargs)
 
     return expr
+
+
+def weights_along(weights, dim):
+    """
+    Return the weights of a derivative along `dim`.
+
+    Weights given as a dict are per Dimension, and a Dimension it leaves out uses
+    Taylor weights. Weights given otherwise are used along every Dimension.
+    """
+    if isinstance(weights, Mapping):
+        return weights.get(dim)
+    return weights
 
 
 def indices_at(expr, dim):
@@ -128,7 +148,8 @@ def index_at(expr, dim):
 @check_input
 def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
                        coefficients='taylor', expand=True, weights=None, side=None,
-                       subdomain=None, arithm_mode='default', spacing_map=None):
+                       subdomain=None, arithm_mode='default', spacing_map=None,
+                       fd_indices=None):
     """
     Arbitrary-order derivative of a given expression.
 
@@ -162,6 +183,9 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
         Use FP32 or FP16 weights, respectively, for half-precision fields.
     spacing_map : dict, optional
         Known spacing values, e.g. `grid.spacing_map`. Other spacings stay symbolic.
+    fd_indices : tuple of numbers, optional
+        The stencil points, as offsets from `x0` in grid spacings. They replace
+        the points given by `fd_order` and `side`.
 
     Returns
     -------
@@ -173,9 +197,10 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
     if deriv_order == 1 and fd_order == 2 and side is None:
         fd_order = 1
 
-    # Zeroth order is the identity when `expr` already sits at `x0`, not a
-    # stencil centred there.
-    if deriv_order == 0 and (not x0 or index_at(expr, dim) == x0.get(dim)):
+    # A zeroth-order derivative of `expr` at its own point is `expr` itself,
+    # unless the stencil points are given
+    if deriv_order == 0 and fd_indices is None and \
+            (not x0 or index_at(expr, dim) == x0.get(dim)):
         return expr
 
     # Enforce stable time coefficients
@@ -183,7 +208,8 @@ def generic_derivative(expr, dim, fd_order, deriv_order, matvec=direct, x0=None,
 
     return make_derivative(expr, dim, fd_order, deriv_order, side,
                            matvec, x0, coefficients, expand, weights, subdomain,
-                           arithm_mode=arithm_mode, spacing_map=spacing_map)
+                           arithm_mode=arithm_mode, spacing_map=spacing_map,
+                           fd_indices=fd_indices)
 
 
 # Backward compatibility
@@ -193,18 +219,34 @@ def first_derivative(expr, dim, fd_order, **kwargs):
 
 def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coefficients,
                     expand, weights=None, subdomain=None, arithm_mode='default',
-                    spacing_map=None):
+                    spacing_map=None, fd_indices=None):
     """Build an expanded sum or an indexed stencil from the same weights."""
     # Expand short time stencils to simplify buffering and streaming
     expand = True if dim.is_Time else expand
 
+    # Weights by row, which vary along `dim` as Function-valued weights do
+    rows = weights if isinstance(weights, RowWeights) else None
+    weights = None if rows is not None else weights
+    if rows is not None:
+        grid = getattr(expr, 'grid', None)
+        if grid is None or dim.root not in grid.dimensions:
+            raise ValueError(f"RowWeights are along a Dimension of the Grid, not {dim}")
+        if fd_indices is not None and len(fd_indices) != rows.ntaps:
+            raise ValueError(f"RowWeights of {rows.ntaps} weights a row, for "
+                             f"{len(fd_indices)} fd_indices {fd_indices}")
+
     # The stencil indices
     nweights, wdim, scale = process_weights(weights, expr, dim)
+    if rows is not None:
+        nweights = rows.ntaps
     indices, x0 = generate_indices(expr, dim, fd_order, side=side, matvec=matvec,
-                                   x0=x0, nweights=nweights)
+                                   x0=x0, nweights=nweights, fd_indices=fd_indices)
     # Finite difference weights corresponding to the indices. Computed via the
     # `coefficients` method (`taylor` or `symbolic`)
-    if weights is None:
+    if rows is not None:
+        factor = dim.spacing**(-deriv_order)
+        weights = [factor*w for w in rows.symbols(dim, expr.grid)]
+    elif weights is None:
         weights = fd_weights_registry[coefficients](expr, deriv_order, indices, x0)
         _, wdim, _ = process_weights(weights, expr, dim)
     elif isinstance(weights, Iterable) and len(weights) != len(indices):
@@ -222,8 +264,9 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
         factor = dim.spacing**(-deriv_order)
         weights = [factor*w for w in weights]
 
-    weights, dtype = _evaluate_weights(weights, expr.dtype, dim.spacing,
-                                       arithm_mode, spacing_map)
+    if rows is None:
+        weights, dtype = _evaluate_weights(weights, expr.dtype, dim.spacing,
+                                           arithm_mode, spacing_map)
 
     # Transpose the FD, if necessary
     if matvec == transpose:
@@ -233,9 +276,17 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
     # Shift index due to staggering, if any
     indices = indices.shift(-(expr.indices_ref[dim] - dim))
 
+    # A weight that varies along `dim` is indexed by the point of the forward
+    # stencil, which the transpose reads
+    varying = any(sympify(w).has(dim) for w in weights)
+    if matvec == transpose and varying:
+        weights = [w.subs(dim, i) for w, i in zip(weights, indices, strict=True)]
+
     # The user may wish to restrict expansion to selected derivatives
     if callable(expand):
         expand = expand(dim)
+    # Weights that vary in space are not stencil coefficients
+    expand = expand or varying
 
     # With a `subdomain`, `expr` is treated as zero outside it: every stencil tap
     # is multiplied by the indicator of the point it reads, 1 if `subdomain`
@@ -246,6 +297,9 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
         growth = merge_growth([expr._growth, {dim.root: indices.radius}])
     else:
         growth = {}
+    # Expanded, a single tap is a product, which has no growth to carry
+    if growth and len(indices) == 1 and not varying:
+        expand = False
 
     if not expand and indices.expr is not None:
         weights = Weights(name='w', dimensions=indices.free_dim,

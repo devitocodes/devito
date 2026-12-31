@@ -12,7 +12,8 @@ from devito import (  # noqa
     Operator, Real, SubDimension, SubDomain, TimeDimension, TimeFunction, configuration,
     cos, norm, sin, solve, switchconfig
 )
-from devito.finite_differences.differentiable import Mul, SafeInv, Weights
+from devito.finite_differences.differentiable import Mul, SafeInv
+from devito.finite_differences.weights import Weights
 from devito.ir import Expression, FindNodes, Interval, IterationSpace, ccode
 from devito.ir.support.guards import GuardExpr, pairwise_or, simplify_and
 from devito.mpi.halo_scheme import HaloTouch
