@@ -12,3 +12,4 @@ from .misc import *  # noqa
 from .derivatives import *  # noqa
 from .localsparse import *  # noqa
 from .unevaluate import *  # noqa
+from .rows import *  # noqa

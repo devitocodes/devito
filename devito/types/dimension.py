@@ -26,6 +26,7 @@ __all__ = [
     'IncrDimension',
     'ModuloDimension',
     'MultiSubDimension',
+    'RowsDimension',
     'SpaceDimension',
     'Spacing',
     'StencilDimension',
@@ -127,6 +128,7 @@ class Dimension(ArgProvider):
     is_Modulo = False
     is_Incr = False
     is_Block = False
+    is_Rows = False
     is_Virtual = False
 
     # Prioritize self's __add__ and __sub__ to construct AffineIndexAccessFunction
@@ -1814,6 +1816,20 @@ class CustomDimension(BasicDimension):
     def _arg_check(self, *args, **kwargs):
         """A CustomDimension performs no runtime checks."""
         return
+
+
+class RowsDimension(CustomDimension):
+
+    """
+    A range of the points of its parent, the rows a stencil takes weights of their
+    own at (see `devito.passes.clusters.rows`).
+
+    Notes
+    -----
+    This type should not be instantiated directly in user code.
+    """
+
+    is_Rows = True
 
 
 class DynamicDimensionMixin:

@@ -12,7 +12,7 @@ from .tools import (
     centered, check_input, direct, generate_indices, left, process_weights, right,
     transpose
 )
-from .weights import TaylorWeights, Weights, fd_weights_registry
+from .weights import RowWeights, TaylorWeights, Weights, fd_weights_registry
 
 __all__ = [
     'centered',
@@ -224,13 +224,29 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
     # Expand short time stencils to simplify buffering and streaming
     expand = True if dim.is_Time else expand
 
+    # Weights by row, which vary along `dim` as Function-valued weights do
+    rows = weights if isinstance(weights, RowWeights) else None
+    weights = None if rows is not None else weights
+    if rows is not None:
+        grid = getattr(expr, 'grid', None)
+        if grid is None or dim.root not in grid.dimensions:
+            raise ValueError(f"RowWeights are along a Dimension of the Grid, not {dim}")
+        if fd_indices is not None and len(fd_indices) != rows.ntaps:
+            raise ValueError(f"RowWeights of {rows.ntaps} weights a row, for "
+                             f"{len(fd_indices)} fd_indices {fd_indices}")
+
     # The stencil indices
     nweights, wdim, scale = process_weights(weights, expr, dim)
+    if rows is not None:
+        nweights = rows.ntaps
     indices, x0 = generate_indices(expr, dim, fd_order, side=side, matvec=matvec,
                                    x0=x0, nweights=nweights, fd_indices=fd_indices)
     # Finite difference weights corresponding to the indices. Computed via the
     # `coefficients` method (`taylor` or `symbolic`)
-    if weights is None:
+    if rows is not None:
+        factor = dim.spacing**(-deriv_order)
+        weights = [factor*w for w in rows.symbols(dim, expr.grid)]
+    elif weights is None:
         weights = fd_weights_registry[coefficients](expr, deriv_order, indices, x0)
         _, wdim, _ = process_weights(weights, expr, dim)
     elif isinstance(weights, Iterable) and len(weights) != len(indices):
@@ -248,8 +264,9 @@ def make_derivative(expr, dim, fd_order, deriv_order, side, matvec, x0, coeffici
         factor = dim.spacing**(-deriv_order)
         weights = [factor*w for w in weights]
 
-    weights, dtype = _evaluate_weights(weights, expr.dtype, dim.spacing,
-                                       arithm_mode, spacing_map)
+    if rows is None:
+        weights, dtype = _evaluate_weights(weights, expr.dtype, dim.spacing,
+                                           arithm_mode, spacing_map)
 
     # Transpose the FD, if necessary
     if matvec == transpose:

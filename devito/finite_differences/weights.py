@@ -1,6 +1,7 @@
 """
-The weights of finite-difference stencils: those Devito generates, those of an
-unexpanded derivative, and those a derivative takes from the user.
+The weights of finite-difference derivatives: the Taylor weights Devito generates,
+the `Weights` of an unexpanded derivative, and the `RowWeights` of a derivative
+whose weights change from row to row of its Dimension.
 """
 
 from functools import cached_property
@@ -14,7 +15,7 @@ from devito.types.array import Array
 from devito.types.basic import Indexed
 from devito.types.dimension import StencilDimension
 
-__all__ = ['Weights']
+__all__ = ['RowWeights', 'Weights']
 
 
 class TaylorWeights(tuple):
@@ -197,3 +198,199 @@ class Weights(Array):
             return sympy.sympify(v)
         else:
             return self[idx]
+
+
+class RowWeights:
+
+    """
+    The weights of a derivative stencil that change from row to row of its
+    Dimension, e.g. the one-sided closures of a derivative next to a boundary, or
+    those of a summation-by-parts operator.
+
+    A derivative is a matrix over the points of its Dimension: row `i` holds the
+    weights the derivative at point `i` takes of the points it reads. A stencil
+    has the same weights on every row. `RowWeights` has the same weights on the
+    interior rows only, and its own on the rows next to the first and the last
+    points, e.g. on a Dimension of `n` points with the taps `(-2, -1, 0, 1, 2)`:
+
+    .. code-block:: text
+
+        taps          -2     -1      0      1      2
+        row 0       [  0,     0,  -3/2,     2,  -1/2 ]    start[0]
+        row 1       [  0,  -1/2,     0,   1/2,     0 ]    start[1]
+        row 2       [1/12, -2/3,     0,   2/3, -1/12 ]    interior
+        ...
+        row n-3     [1/12, -2/3,     0,   2/3, -1/12 ]    interior
+        row n-2     [  0,  -1/2,     0,   1/2,     0 ]    end[0]
+        row n-1     [ 1/2,   -2,   3/2,     0,     0 ]    end[1]
+
+    The rows are those of the whole Grid, whatever the SubDomain or the MPI rank
+    that computes them. Rows outside the Dimension, before the first point or
+    past the last, have weights of zero, the matrix having none. The weights are
+    per unit grid spacing; the derivative scales them by `1/h**deriv_order`.
+
+    An Operator computes each range of rows of the same weights in a loop of its
+    own, with the weights as constants, and leaves out the taps of zero weight:
+    the closure rows above never read past the ends of the Dimension. The
+    transpose of the derivative, `.T`, is the transposed matrix, whatever it
+    applies to, e.g. an expression of other derivatives. The `start` and `end`
+    tables must not overlap: a Dimension has at least as many points as their
+    rows.
+
+    Parameters
+    ----------
+    interior : array-like
+        The weights of the interior rows, one per tap, in the order of the
+        `fd_indices` of the derivative.
+    start : array-like, optional
+        The weights of the rows from the first point of the Dimension, one row of
+        weights per point, the first row that of the first point.
+    end : array-like, optional
+        The weights of the rows up to the last point of the Dimension, one row of
+        weights per point, the last row that of the last point.
+
+    Examples
+    --------
+    A fourth-order first derivative, second-order and one-sided on the first and
+    the last points, centered on the next ones, as in the table above
+
+    >>> from devito import Function, Grid, RowWeights
+    >>> grid = Grid(shape=(16,))
+    >>> x, = grid.dimensions
+    >>> u = Function(name='u', grid=grid, space_order=4)
+    >>> weights = RowWeights([1/12, -2/3, 0, 2/3, -1/12],
+    ...                      start=[[0, 0, -3/2, 2, -1/2], [0, -1/2, 0, 1/2, 0]],
+    ...                      end=[[0, -1/2, 0, 1/2, 0], [1/2, -2, 3/2, 0, 0]])
+    >>> d = u.dx(weights={x: weights}, fd_indices={x: (-2, -1, 0, 1, 2)})
+
+    The weights of a row, counted from the first point, or back from the last
+
+    >>> weights.weight(0, 2), weights.weight(5, 2), weights.weight(0, 2, from_end=True)
+    (-1.5, 0.0, 1.5)
+
+    See `examples/userapi/11_custom_fd_weights.ipynb` for a tutorial.
+    """
+
+    def __init__(self, interior, start=None, end=None):
+        interior = np.array(interior, dtype=np.float64)
+        if interior.ndim != 1:
+            raise ValueError(f"Expected the interior weights as one row, not of shape "
+                             f"{interior.shape}")
+        tables = []
+        for name, table in (('start', start), ('end', end)):
+            table = np.array(np.empty((0, interior.size)) if table is None else table,
+                             dtype=np.float64)
+            if table.ndim != 2 or table.shape[1] != interior.size:
+                raise ValueError(f"Expected the `{name}` weights as rows of "
+                                 f"{interior.size} weights, not of shape {table.shape}")
+            table.setflags(write=False)
+            tables.append(table)
+        if not all(np.isfinite(i).all() for i in [interior, *tables]):
+            raise ValueError("Expected finite weights, not NaN or infinity")
+        self._interior = tuple(float(w) for w in interior)
+        self._start, self._end = tables
+
+    def __eq__(self, other):
+        return isinstance(other, RowWeights) and self._interior == other._interior and \
+            all(a.shape == b.shape and np.array_equal(a, b)
+                for a, b in ((self._start, other._start), (self._end, other._end)))
+
+    def __hash__(self):
+        return hash((self._interior, self._start.shape, self._start.tobytes(),
+                     self._end.shape, self._end.tobytes()))
+
+    def __repr__(self):
+        return (f"RowWeights(interior={self._interior}, start={len(self._start)} rows, "
+                f"end={len(self._end)} rows)")
+
+    @property
+    def interior(self):
+        """The weights of the interior rows."""
+        return self._interior
+
+    @property
+    def start(self):
+        """The weights of the rows from the first point."""
+        return self._start
+
+    @property
+    def end(self):
+        """The weights of the rows up to the last point, the last row that of it."""
+        return self._end
+
+    @property
+    def ntaps(self):
+        """The number of stencil points."""
+        return len(self._interior)
+
+    def weight(self, row, tap, from_end=False):
+        """
+        The weight of `tap` at `row`, counted from the first point, or back from the
+        last if `from_end`; zero before it.
+        """
+        table = self._end[::-1] if from_end else self._start
+        if row < 0:
+            return 0.0
+        if row >= len(table):
+            return self._interior[tap]
+        return float(table[row, tap])
+
+    def symbols(self, dim, grid):
+        """
+        The weight of each stencil point of a derivative along `dim`, by row, as a
+        `RowWeight` at the point the derivative is taken at.
+
+        Parameters
+        ----------
+        dim : Dimension
+            The Dimension of the derivative.
+        grid : Grid
+            The Grid of the derivative.
+        """
+        return [RowWeight(name='rw', dimensions=(dim,), weights=self,
+                          tap=k, grid=grid, dtype=grid.dtype)
+                for k in range(self.ntaps)]
+
+
+class RowWeight(Array):
+
+    """
+    The weight of a stencil point row by row of its Dimension, from `RowWeights`.
+
+    It is a constant in each of the loops of rows of the same weights an Operator
+    takes (see `devito.passes.clusters.rows`), never an array.
+
+    Parameters
+    ----------
+    weights : RowWeights
+        The weights.
+    tap : int
+        The stencil point.
+    """
+
+    is_RowWeight = True
+
+    __rkwargs__ = Array.__rkwargs__ + ('weights', 'tap')
+
+    def __init_finalize__(self, *args, weights=None, tap=None, **kwargs):
+        self._weights = weights
+        self._tap = tap
+        kwargs.setdefault('dtype', np.float64)
+        super().__init_finalize__(*args, **kwargs)
+
+    @property
+    def weights(self):
+        """The weights by row."""
+        return self._weights
+
+    @property
+    def tap(self):
+        """The stencil point."""
+        return self._tap
+
+    def value(self, row, from_end=False):
+        """
+        The weight at `row`, a global index, counted back from the last point if
+        `from_end`.
+        """
+        return self._weights.weight(row, self._tap, from_end)

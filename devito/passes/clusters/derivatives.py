@@ -40,6 +40,8 @@ def lower_index_derivatives(clusters, mode=None, **kwargs):
 
 def _lower_index_derivatives(clusters, **kwargs):
     weights = {}
+    # The weights by row, by their table and stencil point
+    kwargs = {**kwargs, 'row_weights': {}}
     processed = []
     mapper = {}
 
@@ -99,10 +101,13 @@ def _(expr, c, ispace, weights, reusables, mapper, **kwargs):
 
 @_core.register(Indexed)
 def _(expr, c, ispace, weights, reusables, mapper, **kwargs):
+    sregistry = kwargs['sregistry']
+
+    if expr.function.is_RowWeight:
+        return _named_row_weight(expr, kwargs['row_weights'], sregistry), []
     if not isinstance(expr.function, Weights):
         return expr, []
 
-    sregistry = kwargs['sregistry']
     subs_user = kwargs['subs']
 
     # FP16 and FP32 derivatives can both use (-1/h_x, 1/h_x). Keying on
@@ -119,6 +124,20 @@ def _(expr, c, ispace, weights, reusables, mapper, **kwargs):
     rebuilt = expr._subs(w0.indexed, w.indexed)
 
     return rebuilt, []
+
+
+def _named_row_weight(expr, row_weights, sregistry):
+    """
+    `expr`, reading a `RowWeight`, reading that of the same weights and stencil
+    point as any other, under a name of the Operator.
+    """
+    w0 = expr.function
+    key = (w0.weights, w0.tap, w0.dimensions, w0.dtype)
+    try:
+        w = row_weights[key]
+    except KeyError:
+        w = row_weights[key] = w0._rebuild(name=sregistry.make_name(prefix='rw'))
+    return expr._subs(w0.indexed, w.indexed)
 
 
 @_core.register(IndexDerivative)

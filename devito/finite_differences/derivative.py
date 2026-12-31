@@ -19,6 +19,7 @@ from .finite_difference import (
 )
 from .rsfd import d45
 from .tools import direct, transpose
+from .weights import RowWeights
 
 __all__ = ['Derivative']
 
@@ -63,7 +64,10 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
     weights : tuple, Differentiable or dict of {Dimension: weights}, optional
         The finite-difference weights, per unit grid spacing, e.g. those of a
         boundary closure, or a Function of them along a stencil Dimension, which
-        may vary in space and then includes the spacing. A dict gives them per
+        may vary in space and then includes the spacing. Along a Dimension,
+        `RowWeights` gives them row by row of the Dimension, per unit grid spacing,
+        e.g. with the closure rows next to a boundary, and must be given per
+        Dimension for a derivative along several. A dict gives them per
         Dimension; the other Dimensions use Taylor weights.
 
     Examples
@@ -175,7 +179,7 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
         obj._side = kwargs.get("side")
         obj._transpose = kwargs.get("transpose", direct)
         obj._method = kwargs.get("method", 'FD')
-        obj._weights = cls._process_weights(**kwargs)
+        obj._weights = cls._process_weights(obj._dims, **kwargs)
         obj._halo = cls._validate_halo(kwargs.get("halo"))
         obj._subdomain = kwargs.get("subdomain")
         obj._fd_indices = cls._process_fd_indices(obj._dims, **kwargs)
@@ -369,17 +373,19 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
         return sympy.nsimplify(offset, rational=True)
 
     @classmethod
-    def _process_weights(cls, **kwargs):
+    def _process_weights(cls, dims, **kwargs):
         weights = kwargs.get('weights', kwargs.get('w'))
         if weights is None:
             return None
         elif isinstance(weights, Differentiable):
             return weights
         elif isinstance(weights, Mapping):
-            return frozendict({d: w if isinstance(w, Differentiable) else as_tuple(w)
-                               for d, w in weights.items()})
+            return frozendict({d: _weights_of(w) for d, w in weights.items()})
+        elif isinstance(weights, RowWeights) and len(set(dims)) > 1:
+            raise ValueError(f"The RowWeights of a derivative along {dims} must be "
+                             "given per Dimension, e.g. `weights={x: w}`")
         else:
-            return as_tuple(weights)
+            return _weights_of(weights)
 
     def __call__(self, x0=None, fd_order=None, side=None, method=None, **kwargs):
         weights = kwargs.get('weights', kwargs.get('w'))
@@ -901,3 +907,13 @@ class Derivative(sympy.Derivative, Differentiable, Pickable):
                 return self
         else:
             return self
+
+
+def _weights_of(weights):
+    """
+    The weights of a derivative along a Dimension: a Differentiable, `RowWeights`
+    or a tuple.
+    """
+    if isinstance(weights, (Differentiable, RowWeights)):
+        return weights
+    return as_tuple(weights)

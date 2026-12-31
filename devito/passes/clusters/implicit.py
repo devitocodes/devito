@@ -9,7 +9,7 @@ from devito.ir import SEQUENTIAL, Forward, Queue
 from devito.symbolics import retrieve_dimensions
 from devito.tools import Bunch, frozendict, timed_pass
 from devito.types import Eq
-from devito.types.dimension import BlockDimension
+from devito.types.dimension import BlockDimension, RowsDimension
 from devito.types.grid import MultiSubDimension
 
 __all__ = ['generate_implicit']
@@ -233,6 +233,7 @@ def _(dim, cluster):
 
 
 @_lower_msd.register(BlockDimension)
+@_lower_msd.register(RowsDimension)
 def _(dim, cluster):
     # Pull out the parent MultiSubDimension
     msd = [d for d in dim._defines if d.is_MultiSub]
