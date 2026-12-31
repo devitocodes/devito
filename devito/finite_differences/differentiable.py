@@ -1705,8 +1705,9 @@ def _(expr, x0, **kwargs):
 
 @interp_for_fd.register(AbstractFunction)
 def _(expr, x0, **kwargs):
+    # An index without its Dimension, e.g. a fixed row `f(x, 2)`, is not moved
     x0_expr = {d: v for d, v in x0.items() if v.has(d)
-               and expr.indices.get(d, v) is not v}
+               and expr.indices.get(d, v) is not v and expr.indices[d].has(d)}
     if x0_expr:
         return expr.subs({expr.indices[d]: v for d, v in x0_expr.items()})
     else:

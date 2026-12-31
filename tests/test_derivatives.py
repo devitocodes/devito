@@ -953,6 +953,27 @@ class TestFD:
         # Addition should apply the same logic as above for each term
         assert simplify(eq2.evaluate.rhs - (expect1 + expect0)) == 0
 
+    @pytest.mark.parametrize('stagger', [NODE, 'x'])
+    def test_fixed_row(self, stagger):
+        """A fixed row of a derivative is kept when evaluated at a staggered point."""
+        grid = Grid(shape=(7, 7), extent=(6., 6.), dtype=np.float64)
+        x, y = grid.dimensions
+        stagger = x if stagger == 'x' else stagger
+
+        v = Function(name='v', grid=grid, space_order=2, staggered=stagger)
+        b = Function(name='b', grid=grid, space_order=2, staggered=stagger)
+        w = Function(name='w', grid=grid, space_order=2)
+        xx, yy = np.meshgrid(np.arange(7.), np.arange(7.), indexing='ij')
+        v.data[:] = xx*(yy + 1)
+        b.data[:] = 2.
+
+        # d(v)/dx = y + 1, so 3 on the row y=2
+        for rhs, expected in ((v.dx.subs(y, 2), 3.), (v.subs(y, 2).dx, 3.),
+                              ((b*v).dx.subs(y, 2), 6.), ((b*v.dx).subs(y, 2), 6.)):
+            w.data[:] = 0.
+            Operator(Eq(w.subs(y, 0), rhs), opt='noop').apply()
+            assert np.allclose(w.data[1:-1, 0], expected, rtol=0, atol=1e-12)
+
     def test_unexpand_space_interp_w_saved_timefunc(self):
         grid = Grid(shape=(3, 3, 3))
 
